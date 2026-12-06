@@ -2,6 +2,7 @@ package steps
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path"
@@ -325,29 +326,35 @@ func (tls) Check(ctx context.Context, rc provision.RunCtx, s *config.Server, r b
 		if !site.SSL {
 			continue
 		}
-		found, valid, expired, testCert, err := certStatus(ctx, r, site)
-		if err != nil {
-			return provision.CheckResult{}, err
+		// One certificate per cert unit: the site's own domain first (the
+		// primary keeps today's probes and plan lines), then each alias group.
+		for _, u := range site.CertUnits() {
+			found, valid, expired, testCert, err := unitCertStatus(ctx, r, u)
+			if err != nil {
+				return provision.CheckResult{}, err
+			}
+			// A staging cert under a production run must be replaced. Conversely a
+			// production cert satisfies a --ssl-staging run (a staging run must
+			// never issue or replace it) — UNLESS it has already expired, which a
+			// staging run cannot repair, so that is a loud error. The same holds
+			// for an alias group's production lineage whose names changed: only
+			// a production run re-issues it.
+			needsReplace := testCert && !rc.SSLStaging
+			prodCertUnderStagingRun := rc.SSLStaging && found && !testCert && u.Mode == "letsencrypt"
+			if prodCertUnderStagingRun && expired {
+				return provision.CheckResult{}, fmt.Errorf("production certificate for %s has expired and a --ssl-staging run cannot renew it; re-run without --ssl-staging", u.Key)
+			}
+			if (valid && !needsReplace) || prodCertUnderStagingRun {
+				continue
+			}
+			reason := "no valid certificate for " + u.Key
+			changes := []string{"issue " + u.Mode + " certificate for " + u.Key, "install 443 server block"}
+			if needsReplace {
+				reason = "staging certificate present for " + u.Key + "; will re-issue against production"
+				changes = []string{"re-issue production certificate for " + u.Key + " (--force-renewal)", "install 443 server block"}
+			}
+			return provision.CheckResult{Satisfied: false, Reason: reason, Changes: append(changes, orphanChanges...)}, nil
 		}
-		// A staging cert under a production run must be replaced. Conversely a
-		// production cert satisfies a --ssl-staging run (a staging run must
-		// never issue or replace it) — UNLESS it has already expired, which a
-		// staging run cannot repair, so that is a loud error.
-		needsReplace := testCert && !rc.SSLStaging
-		prodCertUnderStagingRun := rc.SSLStaging && found && !testCert && site.CertMode() == "letsencrypt"
-		if prodCertUnderStagingRun && expired {
-			return provision.CheckResult{}, fmt.Errorf("production certificate for %s has expired and a --ssl-staging run cannot renew it; re-run without --ssl-staging", site.Domain)
-		}
-		if (valid && !needsReplace) || prodCertUnderStagingRun {
-			continue
-		}
-		reason := "no valid certificate for " + site.Domain
-		changes := []string{"issue " + site.CertMode() + " certificate for " + site.Domain, "install 443 server block"}
-		if needsReplace {
-			reason = "staging certificate present for " + site.Domain + "; will re-issue against production"
-			changes = []string{"re-issue production certificate for " + site.Domain + " (--force-renewal)", "install 443 server block"}
-		}
-		return provision.CheckResult{Satisfied: false, Reason: reason, Changes: append(changes, orphanChanges...)}, nil
 	}
 	// Post-loop tail is ONE accumulator: orphan sweep actions and deploy-hook
 	// drift merge into a single unsatisfied result. An orphan-only early
@@ -416,51 +423,34 @@ func (tls) Check(ctx context.Context, rc provision.RunCtx, s *config.Server, r b
 	return provision.CheckResult{Satisfied: true, Reason: "TLS state converged"}, nil
 }
 
+// Apply converges every cert unit of every SSL site, then sweeps orphans and
+// converges the deploy hook. One unit's failure never stops another unit: a
+// failing unit (certbot, openssl, the vhost swap) is recorded and the loop
+// goes on; if any failed, the step returns one error naming every failed
+// unit BEFORE the sweep and the hook — exactly as an error skipped them
+// before units existed. A config with one site and no aliases therefore
+// behaves, and fails, exactly as it always did.
 func (st tls) Apply(ctx context.Context, rc provision.RunCtx, s *config.Server, r bssh.Runner) error {
+	var fails []unitFailure
+units:
 	for _, site := range s.Sites {
 		if !site.SSL {
 			continue
 		}
-		found, valid, expired, testCert, err := certStatus(ctx, r, site)
-		if err != nil {
-			return err
-		}
-		needsReplace := testCert && !rc.SSLStaging
-		prodCertUnderStagingRun := rc.SSLStaging && found && !testCert && site.CertMode() == "letsencrypt"
-		if prodCertUnderStagingRun && expired {
-			return fmt.Errorf("production certificate for %s has expired and a --ssl-staging run cannot renew it; re-run without --ssl-staging", site.Domain)
-		}
-		if (valid && !needsReplace) || prodCertUnderStagingRun {
-			continue
-		}
-		if site.CertMode() == "selfsigned" {
-			// No DNS / ACME needed for a self-signed certificate.
-			if err := st.issueSelfSigned(ctx, s, site, r); err != nil {
-				return err
+		for _, u := range site.CertUnits() {
+			if err := st.applyUnit(ctx, rc, s, site, u, r); err != nil {
+				fails = append(fails, unitFailure{unit: u, err: err})
+				if ctx.Err() != nil {
+					// Cancelled (interrupt, or the host session lock was lost):
+					// every later unit would fail the same way without a host
+					// change, so stop here and report what failed.
+					break units
+				}
 			}
-			continue
 		}
-		// Let's Encrypt: the domain must resolve to this host or certbot will
-		// fail the ACME challenge.
-		if !dnsPointsAtHost(site.Domain, s.Host) {
-			if found {
-				// A certificate already exists (staging cert to replace, or a
-				// production cert due for renewal): skipping would report
-				// Applied while the host stays unconverged, drifting forever.
-				// Only a genuine fresh box (no cert yet) may skip with a warning.
-				return fmt.Errorf("cannot issue or renew the certificate for %s: it does not resolve to %s; point DNS at the host (or, for a staging cert, re-run with --ssl-staging to keep it)", site.Domain, s.Host)
-			}
-			// Fresh issue on a box without DNS yet: skip with a warning (the
-			// operator may be staging behind a proxy); do not abort the run.
-			// The run is now knowingly unconverged — the terminal manifest
-			// step must withhold its "full pipeline completed" attestation.
-			rc.Warnf("skipping TLS for %s: it does not resolve to %s", site.Domain, s.Host)
-			rc.MarkUnconverged(fmt.Sprintf("tls skipped issuance for %s: it does not resolve to %s", site.Domain, s.Host))
-			continue
-		}
-		if err := st.issue(ctx, rc, s, site, r, needsReplace); err != nil {
-			return err
-		}
+	}
+	if len(fails) > 0 {
+		return joinUnitFailures(fails)
 	}
 	if err := st.sweepOrphans(ctx, rc, s, r); err != nil {
 		return err
@@ -507,6 +497,113 @@ func (st tls) Apply(ctx context.Context, rc provision.RunCtx, s *config.Server, 
 		}
 	}
 	return nil
+}
+
+// applyUnit converges one cert unit: nothing when its certificate is valid,
+// otherwise a self-signed generation or a Let's Encrypt issuance followed by
+// the site's vhost swap. The site's own domain (the primary unit) keeps
+// today's DNS rules: skip with a warning only when no certificate exists
+// yet, error otherwise. An alias group is skipped with a warning whenever
+// one of its names does not resolve to the host, whether or not a
+// certificate exists — alias names are customer-controlled DNS (a stray
+// AAAA, a moved zone, a name added before its record), and a still-valid
+// certificate keeps serving while Check keeps reporting the group.
+func (st tls) applyUnit(ctx context.Context, rc provision.RunCtx, s *config.Server, site config.Site, u config.CertUnit, r bssh.Runner) error {
+	found, valid, expired, testCert, err := unitCertStatus(ctx, r, u)
+	if err != nil {
+		return err
+	}
+	needsReplace := testCert && !rc.SSLStaging
+	prodCertUnderStagingRun := rc.SSLStaging && found && !testCert && u.Mode == "letsencrypt"
+	if prodCertUnderStagingRun && expired {
+		return fmt.Errorf("production certificate for %s has expired and a --ssl-staging run cannot renew it; re-run without --ssl-staging", u.Key)
+	}
+	if (valid && !needsReplace) || prodCertUnderStagingRun {
+		return nil
+	}
+	if u.Mode == "selfsigned" {
+		// No DNS / ACME needed for a self-signed certificate.
+		return st.issueSelfSigned(ctx, s, site, u, r)
+	}
+	// Let's Encrypt: every name must resolve to this host or certbot will
+	// fail the ACME challenge.
+	if u.Alias {
+		for _, name := range u.Names {
+			if !dnsPointsAtHost(name, s.Host) {
+				rc.Warnf("skipping TLS for alias group %s: %s does not resolve to %s", u.Key, name, s.Host)
+				rc.MarkUnconverged(fmt.Sprintf("tls skipped issuance for alias group %s: %s does not resolve to %s", u.Key, name, s.Host))
+				return nil
+			}
+		}
+	} else if !dnsPointsAtHost(site.Domain, s.Host) {
+		if found {
+			// A certificate already exists (staging cert to replace, or a
+			// production cert due for renewal): skipping would report
+			// Applied while the host stays unconverged, drifting forever.
+			// Only a genuine fresh box (no cert yet) may skip with a warning.
+			return fmt.Errorf("cannot issue or renew the certificate for %s: it does not resolve to %s; point DNS at the host (or, for a staging cert, re-run with --ssl-staging to keep it)", site.Domain, s.Host)
+		}
+		// Fresh issue on a box without DNS yet: skip with a warning (the
+		// operator may be staging behind a proxy); do not abort the run.
+		// The run is now knowingly unconverged — the terminal manifest
+		// step must withhold its "full pipeline completed" attestation.
+		rc.Warnf("skipping TLS for %s: it does not resolve to %s", site.Domain, s.Host)
+		rc.MarkUnconverged(fmt.Sprintf("tls skipped issuance for %s: it does not resolve to %s", site.Domain, s.Host))
+		return nil
+	}
+	return st.issue(ctx, rc, s, site, u, r, needsReplace)
+}
+
+// unitFailure is one cert unit whose Apply failed, with its own error.
+type unitFailure struct {
+	unit config.CertUnit
+	err  error
+}
+
+// joinUnitFailures folds Apply's failed units into the step's one error,
+// one line per unit in processing order. Most unit errors already name the
+// unit's key (certbot, openssl, the DNS and staging refusals); one that does
+// not — a shared operation such as the certbot install or the swap's
+// nginx -t — gains the key as a prefix, so every line says which unit
+// failed. A lone failure of a site's own domain is returned untouched: that
+// is the only failure a config without aliases could report before cert
+// units existed, and its text stays byte-identical.
+func joinUnitFailures(fails []unitFailure) error {
+	if len(fails) == 1 && !fails[0].unit.Alias {
+		return fails[0].err
+	}
+	errs := make([]error, 0, len(fails))
+	for _, f := range fails {
+		if mentionsName(f.err.Error(), f.unit.Key) {
+			errs = append(errs, f.err)
+			continue
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", f.unit.Key, f.err))
+	}
+	if len(errs) == 1 {
+		return errs[0]
+	}
+	return errors.Join(errs...)
+}
+
+// mentionsName reports whether msg contains name as a whole hostname — not
+// as part of a longer one (example.net inside www.example.net does not
+// count), so a group keyed by a parent domain is still named explicitly.
+func mentionsName(msg, name string) bool {
+	hostByte := func(c byte) bool {
+		return c == '.' || c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	}
+	for from := 0; ; {
+		i := strings.Index(msg[from:], name)
+		if i < 0 {
+			return false
+		}
+		start, end := from+i, from+i+len(name)
+		if (start == 0 || !hostByte(msg[start-1])) && (end == len(msg) || !hostByte(msg[end])) {
+			return true
+		}
+		from = start + 1
+	}
 }
 
 // sweepOrphans removes the TLS artifacts of sites no longer in the config.
@@ -566,16 +663,24 @@ func (tls) sweepOrphans(ctx context.Context, rc provision.RunCtx, s *config.Serv
 	return nil
 }
 
-// issue installs certbot, obtains a certificate via the ACME webroot, swaps in
-// the 443 server block, validates and reloads nginx, and ensures the renew timer.
-func (tls) issue(ctx context.Context, rc provision.RunCtx, s *config.Server, site config.Site, r bssh.Runner, forceRenewal bool) error {
-	if err := aptInstall(ctx, r, "certbot"); err != nil {
-		return fmt.Errorf("install certbot: %w", err)
+// certbotIssueCmd is the certonly command for one cert unit: the unit's ACME
+// webroot, every name as -d, the unit's key as the lineage name. For the
+// primary unit (one name, key = the site domain) this is exactly the string
+// berth has always issued. An alias group whose lineage exists with another
+// name set (names added, removed, or both) is re-issued by the same command:
+// with --cert-name naming an existing lineage and a different -d list,
+// certbot asks to confirm the update, that prompt defaults to yes, and
+// --non-interactive takes the default — so it renews the lineage with the new
+// list. --expand is not needed (it only covers the no --cert-name superset
+// case).
+func certbotIssueCmd(rc provision.RunCtx, site config.Site, u config.CertUnit, forceRenewal bool) string {
+	var names strings.Builder
+	for _, n := range u.Names {
+		names.WriteString(" -d " + n)
 	}
-
 	certonly := fmt.Sprintf(
-		"certbot certonly --webroot -w %s -d %s --cert-name %s --agree-tos -m %s --non-interactive",
-		acmeWebroot(site.Domain), site.Domain, site.Domain, shQuote(site.SSLEmail))
+		"certbot certonly --webroot -w %s%s --cert-name %s --agree-tos -m %s --non-interactive",
+		acmeWebroot(u.Key), names.String(), u.Key, shQuote(site.SSLEmail))
 	if rc.SSLStaging {
 		certonly += " --staging"
 	} else {
@@ -589,12 +694,22 @@ func (tls) issue(ctx context.Context, rc provision.RunCtx, s *config.Server, sit
 		// answers "not yet due for renewal" and exits 0 without re-issuing.
 		certonly += " --force-renewal"
 	}
-	if res, err := r.Run(ctx, certonly, nil); err != nil {
+	return certonly
+}
+
+// issue installs certbot, obtains one cert unit's certificate via its ACME
+// webroot, swaps the site's vhost to include the unit's 443 server block,
+// validates and reloads nginx, and ensures the renew timer.
+func (tls) issue(ctx context.Context, rc provision.RunCtx, s *config.Server, site config.Site, u config.CertUnit, r bssh.Runner, forceRenewal bool) error {
+	if err := aptInstall(ctx, r, "certbot"); err != nil {
+		return fmt.Errorf("install certbot: %w", err)
+	}
+	if res, err := r.Run(ctx, certbotIssueCmd(rc, site, u, forceRenewal), nil); err != nil {
 		return err
 	} else if res.ExitCode != 0 {
-		return fmt.Errorf("certbot certonly for %s: %s", site.Domain, res.Stderr)
+		return fmt.Errorf("certbot certonly for %s: %s", u.Key, res.Stderr)
 	}
-	if err := swapToHTTPS(ctx, r, s, site, site.CertUnits()[0]); err != nil {
+	if err := swapToHTTPS(ctx, r, s, site, u); err != nil {
 		return err
 	}
 	// Ensure automatic renewal is enabled.
@@ -606,32 +721,39 @@ func (tls) issue(ctx context.Context, rc provision.RunCtx, s *config.Server, sit
 	return nil
 }
 
-// issueSelfSigned generates a self-signed certificate (no DNS / ACME) and swaps
-// nginx to the 443 block. Useful for staging or domains without public DNS.
-func (tls) issueSelfSigned(ctx context.Context, s *config.Server, site config.Site, r bssh.Runner) error {
+// issueSelfSigned generates one cert unit's self-signed certificate (no DNS /
+// ACME) in the unit's dir — CN = the unit's key, one DNS SAN per name — and
+// swaps the site's vhost to include the unit's 443 block. For the primary
+// unit (CN and only SAN = the site domain) the commands are exactly today's.
+// Useful for staging or domains without public DNS.
+func (tls) issueSelfSigned(ctx context.Context, s *config.Server, site config.Site, u config.CertUnit, r bssh.Runner) error {
 	if err := aptInstall(ctx, r, "openssl"); err != nil {
 		return fmt.Errorf("install openssl: %w", err)
 	}
-	dir := certDir(site)
+	dir := config.UnitCertDir(u)
 	if res, err := r.Run(ctx, "install -d -m 0755 "+shQuote(dir), nil); err != nil {
 		return err
 	} else if res.ExitCode != 0 {
 		return fmt.Errorf("create cert dir %s: %s", dir, res.Stderr)
 	}
+	sans := make([]string, len(u.Names))
+	for i, n := range u.Names {
+		sans[i] = "DNS:" + n
+	}
 	gen := fmt.Sprintf("openssl req -x509 -newkey rsa:2048 -nodes -days 825 -keyout %s -out %s -subj %s -addext %s",
-		shQuote(certKeyPath(site)), shQuote(certFullchainPath(site)),
-		shQuote("/CN="+site.Domain), shQuote("subjectAltName=DNS:"+site.Domain))
+		shQuote(unitKeyPath(u)), shQuote(unitFullchainPath(u)),
+		shQuote("/CN="+u.Key), shQuote("subjectAltName="+strings.Join(sans, ",")))
 	if res, err := r.Run(ctx, gen, nil); err != nil {
 		return err
 	} else if res.ExitCode != 0 {
-		return fmt.Errorf("openssl self-signed for %s: %s", site.Domain, res.Stderr)
+		return fmt.Errorf("openssl self-signed for %s: %s", u.Key, res.Stderr)
 	}
-	if res, err := r.Run(ctx, "chmod 600 "+shQuote(certKeyPath(site)), nil); err != nil {
+	if res, err := r.Run(ctx, "chmod 600 "+shQuote(unitKeyPath(u)), nil); err != nil {
 		return err
 	} else if res.ExitCode != 0 {
-		return fmt.Errorf("chmod key for %s: %s", site.Domain, res.Stderr)
+		return fmt.Errorf("chmod key for %s: %s", u.Key, res.Stderr)
 	}
-	return swapToHTTPS(ctx, r, s, site, site.CertUnits()[0])
+	return swapToHTTPS(ctx, r, s, site, u)
 }
 
 // swapToHTTPS re-renders a site's whole vhost file after one of its cert
@@ -676,22 +798,64 @@ func swapToHTTPS(ctx context.Context, r bssh.Runner, s *config.Server, site conf
 	return markReloaded(ctx, r, "nginx")
 }
 
-// certStatus reports whether a site's certificate exists (found), is valid
-// beyond the renew window, is already expired, and is a certbot test (staging)
-// certificate. valid and expired are distinct: a cert inside the renew window
-// but not yet past its notAfter is (valid=false, expired=false). Let's Encrypt
-// certs are read from `certbot certificates`; self-signed certs keep their
-// direct `openssl x509 -checkend` probe, are never test certs, and report
+// unitCertStatus reports one cert unit's certificate state (see certStatus
+// for the four flags). The primary unit is exactly today's certStatus. An
+// alias group must hold EXACTLY its names: its Let's Encrypt lineage (named
+// by the key) is read with parseLineageStatus and is not valid while its
+// Domains: set differs from the group's; its self-signed certificate is not
+// valid while its DNS SANs differ (one more read-only probe, run only once
+// -checkend passed). A changed name list therefore re-issues the group.
+func unitCertStatus(ctx context.Context, r bssh.Runner, u config.CertUnit) (found, valid, expired, testCert bool, err error) {
+	if !u.Alias {
+		return certStatus(ctx, r, u)
+	}
+	if u.Mode == "selfsigned" {
+		present, fresh, _, _, err := certStatus(ctx, r, u)
+		if err != nil || !fresh {
+			return present, false, false, false, err
+		}
+		path := unitFullchainPath(u)
+		res, err := r.Run(ctx, fmt.Sprintf(sanProbeFmt, shQuote(path)), nil)
+		if err != nil {
+			return false, false, false, false, err
+		}
+		if res.ExitCode != 0 {
+			return false, false, false, false, fmt.Errorf("read the names of %s: openssl exited %d: %s", path, res.ExitCode, strings.TrimSpace(res.Stderr))
+		}
+		return true, sameNameSet(parseSANs(res.Stdout), u.Names), false, false, nil
+	}
+	res, err := r.Run(ctx, "certbot certificates", nil)
+	if err != nil {
+		return false, false, false, false, err
+	}
+	if res.ExitCode != 0 {
+		return false, false, false, false, nil // certbot not installed yet / no certs
+	}
+	expiry, testCert, namesMatch, ok := parseLineageStatus(res.Stdout, u)
+	if !ok {
+		return false, false, false, false, nil
+	}
+	return true, namesMatch && time.Until(expiry) > certRenewWindow, time.Until(expiry) <= 0, testCert, nil
+}
+
+// certStatus reports whether a cert unit's certificate exists (found), is
+// valid beyond the renew window, is already expired, and is a certbot test
+// (staging) certificate — by the rules a site's own domain has always used.
+// valid and expired are distinct: a cert inside the renew window but not yet
+// past its notAfter is (valid=false, expired=false). Let's Encrypt certs are
+// read from `certbot certificates`; self-signed certs keep their direct
+// `openssl x509 -checkend` probe, are never test certs, and report
 // expired=false (the expired/staging distinction only gates the letsencrypt
-// asymmetry, which never applies to self-signed).
-func certStatus(ctx context.Context, r bssh.Runner, site config.Site) (found, valid, expired, testCert bool, err error) {
-	if site.CertMode() == "selfsigned" {
-		exists, err := fileExists(ctx, r, certFullchainPath(site))
+// asymmetry, which never applies to self-signed). unitCertStatus adds the
+// exact-name checks of an alias group on top.
+func certStatus(ctx context.Context, r bssh.Runner, u config.CertUnit) (found, valid, expired, testCert bool, err error) {
+	if u.Mode == "selfsigned" {
+		exists, err := fileExists(ctx, r, unitFullchainPath(u))
 		if err != nil || !exists {
 			return false, false, false, false, err
 		}
 		secs := int(certRenewWindow.Seconds())
-		res, err := r.Run(ctx, fmt.Sprintf("openssl x509 -checkend %d -noout -in %s", secs, shQuote(certFullchainPath(site))), nil)
+		res, err := r.Run(ctx, fmt.Sprintf("openssl x509 -checkend %d -noout -in %s", secs, shQuote(unitFullchainPath(u))), nil)
 		if err != nil {
 			return false, false, false, false, err
 		}
@@ -704,11 +868,101 @@ func certStatus(ctx context.Context, r bssh.Runner, site config.Site) (found, va
 	if res.ExitCode != 0 {
 		return false, false, false, false, nil // certbot not installed yet / no certs
 	}
-	expiry, testCert, ok := parseCertStatus(res.Stdout, site.Domain)
+	expiry, testCert, ok := parseCertStatus(res.Stdout, u.Key)
 	if !ok {
 		return false, false, false, false, nil
 	}
 	return true, time.Until(expiry) > certRenewWindow, time.Until(expiry) <= 0, testCert, nil
+}
+
+// parseLineageStatus scans `certbot certificates` output (layout: see
+// parseCertStatus) for the lineage whose Certificate Name equals the group's
+// key — the /live/<key> lineage nginx serves. ok reports that block was found
+// with a parseable expiry; namesMatch reports that its Domains: set equals
+// the group's names, order-insensitive: a missing name AND an extra name
+// both mean the lineage must be re-issued with the full list (an extra name
+// would keep failing renewal once its challenges stop reaching this host).
+func parseLineageStatus(out string, u config.CertUnit) (expiry time.Time, testCert, namesMatch, ok bool) {
+	const layout = "2006-01-02 15:04:05-07:00"
+	inBlock := false // Certificate Name == u.Key
+	var domains []string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Certificate Name:"):
+			inBlock = strings.TrimSpace(strings.TrimPrefix(line, "Certificate Name:")) == u.Key
+			domains = nil
+		case strings.HasPrefix(line, "Domains:") && inBlock:
+			domains = strings.Fields(strings.TrimPrefix(line, "Domains:"))
+		case strings.HasPrefix(line, "Expiry Date:") && inBlock:
+			val := strings.TrimSpace(strings.TrimPrefix(line, "Expiry Date:"))
+			if i := strings.Index(val, " ("); i >= 0 {
+				testCert = strings.Contains(val[i:], "TEST_CERT")
+				val = val[:i]
+			}
+			t, err := time.Parse(layout, strings.TrimSpace(val))
+			if err != nil {
+				return time.Time{}, false, false, false
+			}
+			return t, testCert, sameNameSet(domains, u.Names), true
+		}
+	}
+	return time.Time{}, false, false, false
+}
+
+// sanProbeFmt reads a certificate's subjectAltName extension (read-only;
+// %s is the shell-quoted certificate path). Only an alias group's
+// self-signed certificate is probed with it.
+const sanProbeFmt = "openssl x509 -noout -ext subjectAltName -in %s"
+
+// parseSANs returns the DNS: entries of sanProbeFmt's output:
+//
+//	X509v3 Subject Alternative Name:
+//	    DNS:shop.example.net, DNS:www.shop.example.net
+//
+// Entries of any other type (IP Address:, email:) are ignored; a certificate
+// without the extension prints nothing and yields nil.
+func parseSANs(out string) []string {
+	var names []string
+	inExt := false
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "X509v3 Subject Alternative Name:") {
+			inExt = true
+			continue
+		}
+		if !inExt {
+			continue
+		}
+		for _, entry := range strings.Split(line, ",") {
+			if n, ok := strings.CutPrefix(strings.TrimSpace(entry), "DNS:"); ok {
+				names = append(names, n)
+			}
+		}
+	}
+	return names
+}
+
+// sameNameSet reports whether a and b hold the same names, ignoring order
+// and repeats.
+func sameNameSet(a, b []string) bool {
+	set := func(names []string) map[string]bool {
+		m := make(map[string]bool, len(names))
+		for _, n := range names {
+			m[n] = true
+		}
+		return m
+	}
+	sa, sb := set(a), set(b)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for n := range sa {
+		if !sb[n] {
+			return false
+		}
+	}
+	return true
 }
 
 // parseCertStatus scans `certbot certificates` output for the lineage whose
