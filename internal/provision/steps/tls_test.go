@@ -2089,3 +2089,304 @@ func TestTLSApplyLonePrimaryFailureKeepsTodaysText(t *testing.T) {
 	}
 	assertNoTLSTail(t, f)
 }
+
+// Alias groups in the orphan sweep: two name sets instead of one. A lineage
+// survives by name when its cert name (or that name minus certbot's -0001
+// suffix) is a KEPT name (site domain or group key); it is shielded when a
+// webroot reference or [[webroot_map]] key names a SHIELD name (site domain
+// only). A group's later names are in neither: nginx reads only
+// /etc/letsencrypt/live/<key>.
+
+// certbotRenewalConf renders a renewal conf the way certbot 2.x/4.x writes it
+// for `certbot certonly --webroot -w <webroot> -d <n1> -d <n2> … --cert-name
+// <name>`: one webroot_path value and one [[webroot_map]] entry per name, all
+// pointing at that webroot.
+func certbotRenewalConf(name, webroot string, names ...string) string {
+	b := "# renew_before_expiry = 30 days\n" +
+		"version = 4.0.0\n" +
+		"archive_dir = /etc/letsencrypt/archive/" + name + "\n" +
+		"cert = /etc/letsencrypt/live/" + name + "/cert.pem\n" +
+		"privkey = /etc/letsencrypt/live/" + name + "/privkey.pem\n" +
+		"chain = /etc/letsencrypt/live/" + name + "/chain.pem\n" +
+		"fullchain = /etc/letsencrypt/live/" + name + "/fullchain.pem\n" +
+		"\n" +
+		"# Options used in the renewal process\n" +
+		"[renewalparams]\n" +
+		"account = 0123456789abcdef0123456789abcdef\n" +
+		"authenticator = webroot\n" +
+		"webroot_path = " + webroot + ",\n" +
+		"server = https://acme-v02.api.letsencrypt.org/directory\n" +
+		"key_type = ecdsa\n" +
+		"[[webroot_map]]\n"
+	for _, n := range names {
+		b += n + " = " + webroot + "\n"
+	}
+	return b
+}
+
+// hostLineage is one renewal conf on a stubbed host: its lineage name and
+// the conf's text.
+type hostLineage struct{ name, conf string }
+
+// stubSweepHost stubs the three orphan-discovery probes: the given renewal
+// confs (listed and readable, in order), plus the ACME webroot and
+// self-signed directory names present under berth's two namespaces.
+func stubSweepHost(f *bssh.FakeRunner, lineages []hostLineage, webroots, sslDirs []string) {
+	var list, wr, ssl strings.Builder
+	for _, l := range lineages {
+		p := "/etc/letsencrypt/renewal/" + l.name + ".conf"
+		list.WriteString(p + "\n")
+		f.On("cat "+shQuote(p), bssh.Result{Stdout: l.conf})
+	}
+	for _, d := range webroots {
+		wr.WriteString("/var/www/berth-acme/" + d + "\n")
+	}
+	for _, d := range sslDirs {
+		ssl.WriteString("/etc/ssl/berth/" + d + "\n")
+	}
+	f.On("if [ -d '/etc/letsencrypt/renewal' ]; then find -H '/etc/letsencrypt/renewal' -mindepth 1 -maxdepth 1 -name '*.conf'; fi",
+		bssh.Result{Stdout: list.String()})
+	f.On("if [ -d '/var/www/berth-acme' ]; then find '/var/www/berth-acme' -mindepth 1 -maxdepth 1 -type d; fi",
+		bssh.Result{Stdout: wr.String()})
+	f.On("if [ -d '/etc/ssl/berth' ]; then find '/etc/ssl/berth' -mindepth 1 -maxdepth 1 -type d; fi",
+		bssh.Result{Stdout: ssl.String()})
+}
+
+// sweepPlan runs orphan discovery — the one code path Check's preview and
+// Apply's sweep share — and returns its planned actions in Apply's order.
+func sweepPlan(t *testing.T, s *config.Server, f *bssh.FakeRunner) []string {
+	t.Helper()
+	o, err := discoverTLSOrphans(context.Background(), f, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o.changes()
+}
+
+// primaryLineage is the site's own berth-issued lineage, app.example.com.
+func primaryLineage() hostLineage {
+	return hostLineage{"app.example.com", certbotRenewalConf("app.example.com", "/var/www/berth-acme/app.example.com", "app.example.com")}
+}
+
+func TestSweepDropsLineageAfterGroupRemoved(t *testing.T) {
+	// The shop group is gone from the config: its lineage (both names in the
+	// map, neither a site domain) and its webroot are orphans.
+	f := bssh.NewFakeRunner()
+	stubSweepHost(f, []hostLineage{
+		primaryLineage(),
+		{"shop.example.net", certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...)},
+	}, []string{"app.example.com", "shop.example.net"}, nil)
+	want := []string{
+		"certbot delete --cert-name shop.example.net",
+		"rm -rf /var/www/berth-acme/shop.example.net",
+	}
+	if got := sweepPlan(t, tlsServer(), f); !reflect.DeepEqual(got, want) {
+		t.Errorf("sweep = %v, want %v", got, want)
+	}
+}
+
+func TestSweepDropsOldKeyAfterReorder(t *testing.T) {
+	// names reordered: the key is now www.shop.example.net, whose lineage
+	// Apply issued this run. The old shop.example.net lineage lists the new
+	// key as a [[webroot_map]] key — map keys are not shield names, so it is
+	// swept with its webroot; the new key's lineage and webroot stay.
+	s := tlsAliasServer([]string{"www.shop.example.net", "shop.example.net"})
+	f := bssh.NewFakeRunner()
+	stubSweepHost(f, []hostLineage{
+		primaryLineage(),
+		{"shop.example.net", certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...)},
+		{"www.shop.example.net", certbotRenewalConf("www.shop.example.net", "/var/www/berth-acme/www.shop.example.net", "www.shop.example.net", "shop.example.net")},
+	}, []string{"app.example.com", "shop.example.net", "www.shop.example.net"}, nil)
+	want := []string{
+		"certbot delete --cert-name shop.example.net",
+		"rm -rf /var/www/berth-acme/shop.example.net",
+	}
+	if got := sweepPlan(t, s, f); !reflect.DeepEqual(got, want) {
+		t.Errorf("sweep = %v, want %v", got, want)
+	}
+}
+
+func TestSweepDropsOldKeyAfterFirstNameDropped(t *testing.T) {
+	// shop.example.net left the group; www.shop.example.net is now its only
+	// name and key. The old lineage names the new key in its map and is
+	// still swept; the new key's lineage and webroot stay.
+	s := tlsAliasServer([]string{"www.shop.example.net"})
+	f := bssh.NewFakeRunner()
+	stubSweepHost(f, []hostLineage{
+		primaryLineage(),
+		{"shop.example.net", certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...)},
+		{"www.shop.example.net", certbotRenewalConf("www.shop.example.net", "/var/www/berth-acme/www.shop.example.net", "www.shop.example.net")},
+	}, []string{"app.example.com", "shop.example.net", "www.shop.example.net"}, nil)
+	want := []string{
+		"certbot delete --cert-name shop.example.net",
+		"rm -rf /var/www/berth-acme/shop.example.net",
+	}
+	if got := sweepPlan(t, s, f); !reflect.DeepEqual(got, want) {
+		t.Errorf("sweep = %v, want %v", got, want)
+	}
+}
+
+func TestSweepKeepsAliasKeyCollisionVariant(t *testing.T) {
+	// certbot's collision variant of a group key survives exactly like a
+	// site domain's -0001 does, and every webroot it references survives
+	// with it: legacy.example.net is neither a kept name nor anything the
+	// config names, but the surviving lineage renews www.shop.example.net
+	// out of it.
+	s := tlsAliasServer(shopNames())
+	collision := "# renew_before_expiry = 30 days\n" +
+		"version = 4.0.0\n" +
+		"archive_dir = /etc/letsencrypt/archive/shop.example.net-0001\n" +
+		"cert = /etc/letsencrypt/live/shop.example.net-0001/cert.pem\n" +
+		"\n" +
+		"[renewalparams]\n" +
+		"account = 0123456789abcdef0123456789abcdef\n" +
+		"authenticator = webroot\n" +
+		"webroot_path = /var/www/berth-acme/shop.example.net, /var/www/berth-acme/legacy.example.net,\n" +
+		"server = https://acme-v02.api.letsencrypt.org/directory\n" +
+		"[[webroot_map]]\n" +
+		"shop.example.net = /var/www/berth-acme/shop.example.net\n" +
+		"www.shop.example.net = /var/www/berth-acme/legacy.example.net\n"
+	if pc := parseRenewalConf(collision); !pc.owned {
+		t.Fatalf("fixture must be berth-owned to exercise the name rule; got %+v", pc)
+	}
+	host := func() *bssh.FakeRunner {
+		f := bssh.NewFakeRunner()
+		stubSweepHost(f, []hostLineage{
+			primaryLineage(),
+			{"shop.example.net-0001", collision},
+		}, []string{"app.example.com", "shop.example.net", "legacy.example.net"}, nil)
+		return f
+	}
+	if got := sweepPlan(t, s, host()); len(got) != 0 {
+		t.Errorf("a group key's collision variant and its webroots must survive; sweep = %v", got)
+	}
+	// Negative control: the survival comes from the group key alone. With
+	// the group gone, the same variant and both its webroots are orphans.
+	want := []string{
+		"certbot delete --cert-name shop.example.net-0001",
+		"rm -rf /var/www/berth-acme/shop.example.net",
+		"rm -rf /var/www/berth-acme/legacy.example.net",
+	}
+	if got := sweepPlan(t, tlsServer(), host()); !reflect.DeepEqual(got, want) {
+		t.Errorf("without the group: sweep = %v, want %v", got, want)
+	}
+}
+
+func TestSweepKeepsLineageShieldedBySiteDomain(t *testing.T) {
+	// Today's shield, unchanged by alias groups in the config: a berth-owned
+	// lineage whose [[webroot_map]] names the site domain survives, and so
+	// does the webroot it references. A lineage whose map names only a
+	// group's later name is not shielded — alias names are not shield names.
+	s := tlsAliasServer(shopNames())
+	f := bssh.NewFakeRunner()
+	stubSweepHost(f, []hostLineage{
+		primaryLineage(),
+		{"old.example.org", certbotRenewalConf("old.example.org", "/var/www/berth-acme/old.example.org", "old.example.org", "app.example.com")},
+		{"old.example.net", certbotRenewalConf("old.example.net", "/var/www/berth-acme/old.example.net", "old.example.net", "www.shop.example.net")},
+	}, []string{"app.example.com", "shop.example.net", "old.example.org", "old.example.net"}, nil)
+	want := []string{
+		"certbot delete --cert-name old.example.net",
+		"rm -rf /var/www/berth-acme/old.example.net",
+	}
+	if got := sweepPlan(t, s, f); !reflect.DeepEqual(got, want) {
+		t.Errorf("sweep = %v, want %v (old.example.org and its webroot survive by the site-domain shield)", got, want)
+	}
+}
+
+func TestSweepWithoutAliasesUnchanged(t *testing.T) {
+	// Without aliases both sets are today's one desired set — every site
+	// domain, SSL or not — so the sweep decides exactly as before (the
+	// existing sweep tests above run unedited against the same code).
+	s := tlsServer()
+	s.Sites = append(s.Sites, tlsNoSSLServer().Sites...)
+	kept, shield := tlsNameSets(s)
+	want := map[string]bool{"app.example.com": true, "kept.example.com": true}
+	if !reflect.DeepEqual(kept, want) || !reflect.DeepEqual(shield, want) {
+		t.Errorf("tlsNameSets = %v, %v; want both %v", kept, shield, want)
+	}
+}
+
+func TestSweepNameSetsKeysAndDomains(t *testing.T) {
+	// kept = site domains + group keys of EVERY site (appdirs creates a
+	// group's webroot on a non-SSL site too, so sweeping it would flap);
+	// shield = site domains only; a group's later names are in neither.
+	s := tlsAliasServer(shopNames())
+	plain := tlsNoSSLServer().Sites[0]
+	plain.Aliases = []config.SiteAlias{{Names: []string{"blog.example.org", "www.blog.example.org"}}}
+	s.Sites = append(s.Sites, plain)
+	kept, shield := tlsNameSets(s)
+	wantKept := map[string]bool{"app.example.com": true, "shop.example.net": true, "kept.example.com": true, "blog.example.org": true}
+	wantShield := map[string]bool{"app.example.com": true, "kept.example.com": true}
+	if !reflect.DeepEqual(kept, wantKept) {
+		t.Errorf("kept = %v, want %v", kept, wantKept)
+	}
+	if !reflect.DeepEqual(shield, wantShield) {
+		t.Errorf("shield = %v, want %v", shield, wantShield)
+	}
+}
+
+func TestSweepKeepsSelfSignedAliasDir(t *testing.T) {
+	// A self-signed group's cert dir (and the webroot appdirs keeps for it)
+	// is named by its key and survives; once the group leaves the config,
+	// both are orphans.
+	s := tlsServer()
+	s.Sites[0].Aliases = []config.SiteAlias{{Names: []string{"test.example.org", "www.test.example.org"}, SSLMode: "selfsigned"}}
+	host := func() *bssh.FakeRunner {
+		f := bssh.NewFakeRunner()
+		stubSweepHost(f, []hostLineage{primaryLineage()},
+			[]string{"app.example.com", "test.example.org"}, []string{"test.example.org"})
+		return f
+	}
+	if got := sweepPlan(t, s, host()); len(got) != 0 {
+		t.Errorf("a configured self-signed group's dirs must survive; sweep = %v", got)
+	}
+	want := []string{
+		"rm -rf /var/www/berth-acme/test.example.org",
+		"rm -rf /etc/ssl/berth/test.example.org",
+	}
+	if got := sweepPlan(t, tlsServer(), host()); !reflect.DeepEqual(got, want) {
+		t.Errorf("after the group is dropped: sweep = %v, want %v", got, want)
+	}
+}
+
+func TestSweepKeepsConvergedAliasGroup(t *testing.T) {
+	// The end-to-end regression: on a converged host the group's lineage
+	// and webroot are neither previewed by Check nor removed by Apply.
+	// Every sweep command is left unstubbed, so attempting one fails Apply.
+	s := tlsAliasServer(shopNames())
+	later := time.Now().Add(60 * 24 * time.Hour)
+	host := func() *bssh.FakeRunner {
+		f := bssh.NewFakeRunner()
+		stubLEHookTail(f)
+		stubSweepHost(f, []hostLineage{
+			primaryLineage(),
+			{"shop.example.net", certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...)},
+		}, []string{"app.example.com", "shop.example.net"}, nil)
+		f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
+			certbotLineage("app.example.com", []string{"app.example.com"}, later),
+			certbotLineage("shop.example.net", shopNames(), later),
+		)})
+		return f
+	}
+
+	c := host()
+	hookStub(t, c)
+	c.On("systemctl is-active certbot.timer", bssh.Result{Stdout: "active\n"})
+	cr, err := TLS().Check(context.Background(), provision.RunCtx{}, s, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cr.Satisfied {
+		t.Errorf("a converged alias group must not read as orphan drift; got %s %v", cr.Reason, cr.Changes)
+	}
+
+	a := host()
+	if err := TLS().Apply(context.Background(), provision.RunCtx{}, s, a); err != nil {
+		t.Fatalf("Apply() = %v", err)
+	}
+	for _, call := range a.Calls() {
+		if strings.HasPrefix(call.Cmd, "certbot delete") || strings.HasPrefix(call.Cmd, "rm -rf") {
+			t.Errorf("Apply swept a configured group's artifact: %q", call.Cmd)
+		}
+	}
+}

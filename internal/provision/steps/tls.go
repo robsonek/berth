@@ -176,9 +176,10 @@ func certNameBase(name string) (base string, ok bool) {
 	return name[:i], true
 }
 
-// tlsOrphans holds the TLS artifacts of sites no longer in the config:
-// berth-owned Let's Encrypt lineages plus leftover ACME-webroot and
-// self-signed directory names (domains) in berth's namespaces.
+// tlsOrphans holds the TLS artifacts of sites and alias groups no longer in
+// the config: berth-owned Let's Encrypt lineages plus leftover ACME-webroot
+// and self-signed directory names (site domains or group keys) in berth's
+// namespaces.
 type tlsOrphans struct {
 	lineages []tlsLineage
 	webroots []string
@@ -202,24 +203,48 @@ func (o tlsOrphans) changes() []string {
 	return out
 }
 
-// discoverTLSOrphans finds the TLS artifacts left behind by sites no longer
-// in the config. Every renewal conf is read; parseRenewalConf decides
-// ownership and extracts berth-webroot references. A lineage is swept iff it
-// is berth-owned and NOTHING it provably serves is still desired: not its
-// cert name, not the cert name minus certbot's collision suffix (-0001), not
-// any [[webroot_map]] key, and not any webroot reference. The webroot
-// references of every SURVIVING lineage (configured name, shielded, or
-// foreign-but-referencing) are protected from the directory sweep — a
-// surviving renewal must keep the directory its challenge lands in — and a
-// surviving conf whose webroot value covers the namespace root suppresses
-// the webroot-dir sweep entirely (every dir is potentially referenced).
-// Directory classes are owned by their berth-only namespaces. Retention wins
-// every ambiguity.
-func discoverTLSOrphans(ctx context.Context, r bssh.Runner, s *config.Server) (tlsOrphans, error) {
-	desired := make(map[string]bool, len(s.Sites))
+// tlsNameSets returns the two name sets the orphan sweep keys on. kept names
+// what berth renders and creates on the host: every site domain plus every
+// alias group's key (config.CertUnits), of every site — SSL or not, since
+// appdirs creates a group's ACME webroot either way. Lineages, webroot dirs
+// and self-signed dirs survive by a kept name. shield is every site domain
+// only — exactly the one desired set the sweep used before alias groups: a
+// lineage whose webroot references or [[webroot_map]] keys name a site
+// domain stays. A group's later names are deliberately in neither, and a
+// group key is not a shield name: nginx only ever reads
+// /etc/letsencrypt/live/<key>, so a berth-owned lineage that is neither a
+// current key nor a site domain serves nothing berth renders — that is what
+// sweeps the old lineage after a group is removed, re-keyed by a reorder or
+// by dropping its first name, or after a former site became a later name of
+// a group. Without aliases both sets equal the old desired set.
+func tlsNameSets(s *config.Server) (kept, shield map[string]bool) {
+	kept = make(map[string]bool, len(s.Sites))
+	shield = make(map[string]bool, len(s.Sites))
 	for _, site := range s.Sites {
-		desired[site.Domain] = true
+		shield[site.Domain] = true
+		for _, u := range site.CertUnits() {
+			kept[u.Key] = true // the primary unit's key is site.Domain
+		}
 	}
+	return kept, shield
+}
+
+// discoverTLSOrphans finds the TLS artifacts left behind by sites and alias
+// groups no longer in the config. Every renewal conf is read;
+// parseRenewalConf decides ownership and extracts berth-webroot references.
+// A lineage is swept iff it is berth-owned, its cert name is not a kept name
+// (tlsNameSets), the cert name minus certbot's collision suffix (-0001) is
+// not a kept name, and no [[webroot_map]] key or webroot reference is a
+// shield name. The webroot references of every SURVIVING lineage (kept name,
+// shielded, or foreign-but-referencing) are protected from the directory
+// sweep — a surviving renewal must keep the directory its challenge lands in
+// — and a surviving conf whose webroot value covers the namespace root
+// suppresses the webroot-dir sweep entirely (every dir is potentially
+// referenced). A webroot dir survives by a kept name or that protection, a
+// self-signed dir by a kept name. Directory classes are owned by their
+// berth-only namespaces. Retention wins every ambiguity.
+func discoverTLSOrphans(ctx context.Context, r bssh.Runner, s *config.Server) (tlsOrphans, error) {
+	kept, shield := tlsNameSets(s)
 	var o tlsOrphans
 	protected := map[string]bool{}
 	sweepWebroots := true
@@ -239,23 +264,23 @@ func discoverTLSOrphans(ctx context.Context, r bssh.Runner, s *config.Server) (t
 		pc := parseRenewalConf(res.Stdout)
 		shielded := false
 		for _, d := range pc.refs {
-			if desired[d] {
+			if shield[d] {
 				shielded = true
 			}
 		}
 		for _, d := range pc.domains {
-			if desired[d] {
+			if shield[d] {
 				shielded = true
 			}
 		}
-		if base, ok := certNameBase(name); ok && desired[base] {
+		if base, ok := certNameBase(name); ok && kept[base] {
 			shielded = true
 		}
-		if pc.owned && !desired[name] && !shielded {
+		if pc.owned && !kept[name] && !shielded {
 			o.lineages = append(o.lineages, tlsLineage{name: name, webroots: pc.refs})
 			continue
 		}
-		// The lineage stays (configured name, shielded, or foreign): the
+		// The lineage stays (kept name, shielded, or foreign): the
 		// directories it references stay with it. An unbounded reference
 		// makes every webroot dir potentially served, so the whole webroot
 		// sweep is off for this run. (An orphaned lineage can never be
@@ -273,7 +298,7 @@ func discoverTLSOrphans(ctx context.Context, r bssh.Runner, s *config.Server) (t
 			return tlsOrphans{}, err
 		}
 		for _, d := range webrootDirs {
-			if name := strings.TrimPrefix(d, acmeWebrootBase+"/"); !desired[name] && !protected[name] {
+			if name := strings.TrimPrefix(d, acmeWebrootBase+"/"); !kept[name] && !protected[name] {
 				o.webroots = append(o.webroots, name)
 			}
 		}
@@ -283,7 +308,7 @@ func discoverTLSOrphans(ctx context.Context, r bssh.Runner, s *config.Server) (t
 		return tlsOrphans{}, err
 	}
 	for _, d := range sslDirs {
-		if name := strings.TrimPrefix(d, selfSignedCertBase+"/"); !desired[name] {
+		if name := strings.TrimPrefix(d, selfSignedCertBase+"/"); !kept[name] {
 			o.sslDirs = append(o.sslDirs, name)
 		}
 	}
@@ -606,7 +631,8 @@ func mentionsName(msg, name string) bool {
 	}
 }
 
-// sweepOrphans removes the TLS artifacts of sites no longer in the config.
+// sweepOrphans removes the TLS artifacts of sites and alias groups no longer
+// in the config (discoverTLSOrphans).
 // Order: certbot deletes first (the lineage is the part that actively
 // misbehaves, and it references the webroot), then the ACME webroots, then
 // the self-signed dirs. Lineages go through certbot's own CLI only — never
