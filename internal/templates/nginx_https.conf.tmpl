@@ -1,7 +1,7 @@
 server {
     listen 80;
     listen [::]:80;
-    server_name {{ .Domain }};
+    server_name {{ .ServerNames }};
 
     server_tokens off;
 
@@ -28,7 +28,7 @@ server {
 {{- if .HTTP3 }}
     http3 on;
 {{- end }}
-    server_name {{ .Domain }};
+    server_name {{ .ServerNames }};
     root {{ .DeployPath }}/current/public;
     index index.php;
 

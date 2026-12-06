@@ -35,9 +35,22 @@ func RenderINI(name string, data any) ([]byte, error) {
 	return render(ManagedMarkerINI, name, data)
 }
 
+// RenderFragment executes the named template with data and NO marker line.
+// Use it only for content appended to a Render result in the same file (for
+// example, further server blocks after a vhost's first one): the marker must
+// stay the file's first line, and a fragment written on its own would make a
+// managed file read as foreign.
+func RenderFragment(name string, data any) ([]byte, error) {
+	return render("", name, data)
+}
+
+// render executes the named template after the marker line; an empty marker
+// writes none (RenderFragment).
 func render(marker, name string, data any) ([]byte, error) {
 	var buf bytes.Buffer
-	buf.WriteString(marker + "\n")
+	if marker != "" {
+		buf.WriteString(marker + "\n")
+	}
 	if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
 		return nil, err
 	}

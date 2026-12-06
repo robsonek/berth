@@ -220,7 +220,8 @@ func renderSiteNginx(ctx context.Context, r bssh.Runner, s *config.Server, site 
 	return renderNginxHTTP(s, site)
 }
 
-// nginxData is the render input for both nginx server-block templates. Socket is
+// nginxData is the render input for both nginx server-block templates.
+// ServerNames is the server_name value (the names joined by one space). Socket is
 // the site's own PHP-FPM socket so each domain proxies to its own pool/user;
 // CertPath/KeyPath point at the site's TLS material (LE or self-signed). HTTP3
 // adds the QUIC listeners + Alt-Svc; QUICReuseport marks the one site that owns
@@ -230,13 +231,13 @@ func renderSiteNginx(ctx context.Context, r bssh.Runner, s *config.Server, site 
 // config (tuning.php_upload_max + headroom), so site re-render and tls swap stay
 // byte-identical.
 type nginxData struct {
-	Domain, DeployPath, ACMEWebroot, Socket, CertPath, KeyPath, BodyMax string
-	HTTP3, QUICReuseport, HSTS, CloudflareOnly                          bool
+	ServerNames, DeployPath, ACMEWebroot, Socket, CertPath, KeyPath, BodyMax string
+	HTTP3, QUICReuseport, HSTS, CloudflareOnly                               bool
 }
 
 func nginxRenderData(s *config.Server, site config.Site) nginxData {
 	return nginxData{
-		Domain: site.Domain, DeployPath: site.DeployPath,
+		ServerNames: site.Domain, DeployPath: site.DeployPath,
 		ACMEWebroot: acmeWebroot(site.Domain), Socket: fpmSocket(site.Domain),
 		CertPath: certFullchainPath(site), KeyPath: certKeyPath(site),
 		HTTP3:         site.HTTP3,

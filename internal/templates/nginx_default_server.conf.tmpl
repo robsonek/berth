@@ -1,0 +1,18 @@
+{{/* The catch-all for every name no site serves (nginx.reject_unknown_hosts):
+plain HTTP gets 444 (connection closed), TLS gets its handshake refused, so no
+site's certificate is ever presented for a foreign name and the block needs no
+certificate of its own. With HTTP/3 it carries the QUIC listeners and is the
+one listener with `reuseport` on that socket (it is parsed before every vhost). */ -}}
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+{{- if .QUIC }}
+    listen 443 quic reuseport default_server;
+    listen [::]:443 quic reuseport default_server;
+{{- end }}
+    server_name _;
+    ssl_reject_handshake on;
+    return 444;
+}

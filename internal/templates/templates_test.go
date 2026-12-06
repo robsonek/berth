@@ -62,15 +62,15 @@ func TestManagedMarkerIsFrozen(t *testing.T) {
 }
 
 type nginxData struct {
-	Domain, DeployPath, ACMEWebroot, Socket, CertPath, KeyPath, BodyMax string
-	HTTP3, QUICReuseport, HSTS, CloudflareOnly                          bool
+	ServerNames, DeployPath, ACMEWebroot, Socket, CertPath, KeyPath, BodyMax string
+	HTTP3, QUICReuseport, HSTS, CloudflareOnly                               bool
 }
 
 const testSocket = "/run/php/berth-app_example_com.sock"
 
 func nginxGoldenData() nginxData {
 	return nginxData{
-		Domain: "app.example.com", DeployPath: "/home/deploy/myapp",
+		ServerNames: "app.example.com", DeployPath: "/home/deploy/myapp",
 		ACMEWebroot: "/var/www/berth-acme/app.example.com", Socket: testSocket,
 		CertPath: "/etc/letsencrypt/live/app.example.com/fullchain.pem",
 		KeyPath:  "/etc/letsencrypt/live/app.example.com/privkey.pem",
@@ -112,6 +112,106 @@ func TestRenderNginxHTTPSCloudflareGolden(t *testing.T) {
 	d := nginxGoldenData()
 	d.CloudflareOnly = true
 	checkGolden(t, "nginx_https.conf.tmpl", "nginx_https_cloudflare.golden", d)
+}
+
+// TestNginxHTTPSMultipleServerNames: an alias group renders as one server
+// block per listener set whose server_name lists every name of the group,
+// space-separated — the HTTPS template's redirect block and its 443 block,
+// the HTTP-only template's single block.
+func TestNginxHTTPSMultipleServerNames(t *testing.T) {
+	d := nginxGoldenData()
+	d.ServerNames = "shop.example.net www.shop.example.net"
+	const want = "server_name shop.example.net www.shop.example.net;"
+	for tmplName, count := range map[string]int{"nginx_https.conf.tmpl": 2, "nginx_http.conf.tmpl": 1} {
+		out, err := Render(tmplName, d)
+		if err != nil {
+			t.Fatalf("Render(%q): %v", tmplName, err)
+		}
+		if got := strings.Count(string(out), want); got != count {
+			t.Errorf("%s: %q appears %d times, want %d:\n%s", tmplName, want, got, count, out)
+		}
+	}
+}
+
+// TestRenderFragmentHasNoMarker: a fragment is the template body alone, so it
+// can be appended to a Render result in the same file without a second marker
+// line — and it is byte-for-byte what Render writes after the marker.
+func TestRenderFragmentHasNoMarker(t *testing.T) {
+	d := nginxGoldenData()
+	frag, err := RenderFragment("nginx_http.conf.tmpl", d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(string(frag), ManagedMarker) {
+		t.Errorf("RenderFragment output starts with the managed marker:\n%s", frag)
+	}
+	full, err := Render("nginx_http.conf.tmpl", d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, ok := strings.Cut(string(full), "\n")
+	if !ok {
+		t.Fatalf("Render output has no newline:\n%s", full)
+	}
+	if string(frag) != body {
+		t.Errorf("RenderFragment differs from Render minus its marker line\n got:\n%s\nwant:\n%s", frag, body)
+	}
+}
+
+// defaultServerData mirrors the catch-all's render input in the steps package.
+type defaultServerData struct{ QUIC bool }
+
+func TestRenderNginxDefaultServerGolden(t *testing.T) {
+	checkGolden(t, "nginx_default_server.conf.tmpl", "nginx_default_server.golden", defaultServerData{})
+}
+
+func TestRenderNginxDefaultServerQUICGolden(t *testing.T) {
+	checkGolden(t, "nginx_default_server.conf.tmpl", "nginx_default_server_quic.golden", defaultServerData{QUIC: true})
+}
+
+// TestDefaultServerRejectsWithoutCertificate: the catch-all answers every
+// unknown name without a certificate of its own — 444 over plain HTTP, a
+// refused handshake over TLS — so it can never present a site's certificate
+// for a name the site does not serve. Only with HTTP/3 does it carry the QUIC
+// listeners, and then it owns the one `reuseport` on that socket.
+func TestDefaultServerRejectsWithoutCertificate(t *testing.T) {
+	quicLines := []string{
+		"listen 443 quic reuseport default_server;",
+		"listen [::]:443 quic reuseport default_server;",
+	}
+	for _, quic := range []bool{false, true} {
+		out, err := Render("nginx_default_server.conf.tmpl", defaultServerData{QUIC: quic})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(out)
+		for _, want := range []string{
+			"listen 80 default_server;",
+			"listen [::]:80 default_server;",
+			"listen 443 ssl default_server;",
+			"listen [::]:443 ssl default_server;",
+			"server_name _;",
+			"ssl_reject_handshake on;",
+			"return 444;",
+		} {
+			if !strings.Contains(s, want) {
+				t.Errorf("QUIC=%v: missing %q:\n%s", quic, want, s)
+			}
+		}
+		for _, banned := range []string{"ssl_certificate", "ssl_ecdh_curve"} {
+			if strings.Contains(s, banned) {
+				t.Errorf("QUIC=%v: the catch-all must not set %s:\n%s", quic, banned, s)
+			}
+		}
+		for _, line := range quicLines {
+			if got := strings.Contains(s, line); got != quic {
+				t.Errorf("QUIC=%v: contains %q = %v:\n%s", quic, line, got, s)
+			}
+		}
+		if !quic && strings.Contains(s, "quic") {
+			t.Errorf("QUIC=false: no QUIC listener expected:\n%s", s)
+		}
+	}
 }
 
 func TestRenderPHPOpcacheGolden(t *testing.T) {
