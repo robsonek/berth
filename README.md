@@ -11,6 +11,8 @@ separate deployer ([Deployer PHP](https://deployer.org)) to ship code.
 A *berth* is the prepared place where a vessel docks: berth readies the server,
 then the deployer brings the code alongside.
 
+berth targets Laravel 13. The `shared/.env` it seeds for a site uses Laravel's own connection for the configured engine — `mariadb` (the dedicated MariaDB connection Laravel has shipped since version 11) or `pgsql` — so the application runs the same SQL grammar in production as in a CI that tests against the same engine.
+
 ## Install
 
 Prebuilt binaries are published for Linux, macOS, and Windows (amd64/arm64) on
@@ -1536,6 +1538,7 @@ what berth provisions for the site, and stops the run when it does not:
 
 | Key | Expected value |
 | --- | --- |
+| `DB_CONNECTION` | a connection of the configured engine — with MariaDB `mariadb` (what berth seeds) or `mysql` (what berth seeded before 1.4.0; both reach the same server, only Laravel's SQL grammar differs), with PostgreSQL `pgsql`. A missing line is refused as well: another value means the app talks to an engine berth does not provision, and backups would dump the wrong one |
 | `DB_DATABASE` | the site's `database.name` |
 | `DB_USERNAME` | the site's `database.user` |
 | `DB_URL` | absent or empty (`DB_URL=`, `""`, `''`, `null` or `(null)`) — Laravel lets a URL override the keys above |

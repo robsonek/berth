@@ -2,6 +2,16 @@
 
 Notable changes to berth. Older releases are documented on the [GitHub Releases](https://github.com/robsonek/berth/releases) page.
 
+## [Unreleased]
+
+### Changed
+
+- **A new MariaDB site's `shared/.env` uses Laravel's `mariadb` connection.** berth used to seed `DB_CONNECTION=mysql`, so on a MariaDB host Laravel ran its MySQL SQL grammar while the dedicated MariaDB connection (in Laravel since version 11) generates different SQL: native `uuid` columns instead of `char(36)`, `json_value(...)` for JSON paths instead of `json_unquote(json_extract(...))`, and its own JSON value casts. An application whose tests run on the `mariadb` connection therefore ran other SQL in production. berth now seeds `DB_CONNECTION=mariadb`. berth targets Laravel 13; an application on Laravel 10 or older has no `mariadb` connection and needs `DB_CONNECTION=mysql` in its `.env`, which berth accepts. An existing `.env` is never rewritten: a host seeded with `mysql` keeps it, and switching is one edit of that line, best made before the first migration, since tables created under one grammar keep their column types.
+
+### Fixed
+
+- **The `database` step no longer refuses `DB_CONNECTION=mariadb`.** Its engine check accepted only the exact line berth seeded, so a MariaDB site could not move to Laravel's `mariadb` connection. With MariaDB it now accepts `mariadb` and `mysql`, which reach the same server; with PostgreSQL it accepts `pgsql`. Another engine's connection, or a missing line, is still refused before anything changes on the host, and `--force` still does not override it. The line now follows the rules of the other keys the step checks: the value may be unquoted, double-quoted or single-quoted (`DB_CONNECTION="mysql"` used to be refused), and a `DB_CONNECTION` on more than one line, or assigned as `export DB_CONNECTION=…`, with leading whitespace or with spaces around `=`, is refused whatever the values. The README's table of checked `.env` keys lists `DB_CONNECTION`.
+
 ## [1.3.0] — 2026-12-06
 
 A config that sets `sites[].aliases` or `nginx.reject_unknown_hosts` should raise its `requires_berth` to `v1.3.0`, so an older berth names the version it needs instead of rejecting the key. A config that sets neither renders the same files as before.
