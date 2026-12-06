@@ -728,3 +728,28 @@ func TestSameDNSNames(t *testing.T) {
 		})
 	}
 }
+
+// TestHostsAliasConverged pins the integration mirror of the system step's
+// /etc/hosts rule: exactly one 127.0.1.1 line naming the FQDN and its short
+// name, berth's marker optional (cloud-init writes the line unmarked).
+func TestHostsAliasConverged(t *testing.T) {
+	const fqdn = "web1.example.com"
+	cases := []struct {
+		name  string
+		hosts string
+		want  bool
+	}{
+		{"marked line", "127.0.0.1 localhost\n127.0.1.1 web1.example.com web1 # managed by berth\n", true},
+		{"unmarked cloud-init line", "127.0.1.1 web1.example.com web1\n127.0.0.1 localhost\n", true},
+		{"wrong names", "127.0.1.1 web2.example.com web2\n", false},
+		{"fqdn without the short alias", "127.0.1.1 web1.example.com\n", false},
+		{"two 127.0.1.1 lines", "127.0.1.1 web1.example.com web1 # managed by berth\n127.0.1.1 web1.example.com web1\n", false},
+		{"no 127.0.1.1 line", "127.0.0.1 localhost\n", false},
+		{"commented-out alias only", "# 127.0.1.1 web1.example.com web1\n", false},
+	}
+	for _, tc := range cases {
+		if got := hostsAliasConverged(tc.hosts, fqdn); got != tc.want {
+			t.Errorf("%s: hostsAliasConverged = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
