@@ -53,8 +53,9 @@ default server through the host address:
   header, must have the connection closed without any response
   (`return 444`).
 - On :443, a TLS handshake with SNI `unknown.invalid`, and one with no SNI,
-  must fail before the server presents any certificate
-  (`ssl_reject_handshake`). A closed port does not count as a refusal.
+  must be refused with a TLS alert before the server presents any
+  certificate (`ssl_reject_handshake`). A closed port, no answer, a close
+  without an alert, or a non-TLS answer does not count as a refusal.
 
 The catch-all refuses the bare-address probes (`GET http://<host>/` and its
 HTTPS twin) by design. They are skipped unless `host` itself is a site domain

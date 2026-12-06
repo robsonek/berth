@@ -415,10 +415,11 @@ const unknownHost = "unknown.invalid"
 // nginx.reject_unknown_hosts, through the host address: on :80 a request for
 // an unknown Host — or with no Host header at all — gets no HTTP response
 // (return 444 closes the connection), and on :443 a TLS handshake with an
-// unknown SNI — or with no SNI, as a scan by bare address sends — fails
-// before the server presents any certificate (ssl_reject_handshake). HTTP/3
-// is not checked here: the module has no QUIC client, and the live gate
-// checks the QUIC listener with curl. A no-op without the knob.
+// unknown SNI — or with no SNI, as a scan by bare address sends — is refused
+// with a TLS alert before the server presents any certificate
+// (ssl_reject_handshake). HTTP/3 is not checked here: the module has no QUIC
+// client, and the live gate checks the QUIC listener with curl. A no-op
+// without the knob.
 func assertUnknownHostRefused(ctx context.Context, t *testing.T, srv *config.Server) {
 	t.Helper()
 	if !srv.Nginx.RejectUnknownHosts {
@@ -444,7 +445,7 @@ func assertUnknownHostRefused(ctx context.Context, t *testing.T, srv *config.Ser
 		if why, err := tlsHandshakeRefused(ctx, tlsAddr, sni); err != nil {
 			t.Errorf("reject_unknown_hosts: %s, %s: %v", tlsAddr, label, err)
 		} else {
-			t.Logf("reject_unknown_hosts: %s, %s: handshake refused without a certificate (%s)", tlsAddr, label, why)
+			t.Logf("reject_unknown_hosts: %s, %s: handshake refused with an alert and no certificate (%s)", tlsAddr, label, why)
 		}
 	}
 }
@@ -484,11 +485,13 @@ func plainHTTPRefused(ctx context.Context, addr, request string) error {
 
 // tlsHandshakeRefused opens a TCP connection to addr and runs a TLS
 // handshake offering sni as the server name ("" sends no SNI extension, as a
-// client connecting by bare address does). It returns the handshake's error
-// text when the server refused the handshake before presenting any
-// certificate (nginx's ssl_reject_handshake), and an error when the
-// connection could not be opened (a closed port proves nothing), a
-// certificate was presented, or the handshake completed. Verification is
+// client connecting by bare address does). The only refusal is a TLS alert
+// received before the server presented any certificate — what nginx's
+// ssl_reject_handshake sends, with or without SNI — and its text is
+// returned. Anything else is an error naming what happened: the connection
+// could not be opened (a closed port proves nothing), a certificate was
+// presented, the handshake completed, or it failed without an alert (no
+// answer in time, a close or reset, a non-TLS answer). Verification is
 // skipped on purpose: the question is whether ANY certificate is shown.
 func tlsHandshakeRefused(ctx context.Context, addr, sni string) (refusal string, err error) {
 	d := net.Dialer{Timeout: probeTimeout}
@@ -518,7 +521,29 @@ func tlsHandshakeRefused(ctx context.Context, addr, sni string) (refusal string,
 	if herr == nil {
 		return "", errors.New("the handshake completed, want it refused")
 	}
-	return herr.Error(), nil
+	// crypto/tls reports an alert received from the peer as a *net.OpError
+	// whose Op is "remote error" (a close_notify alert ends as io.EOF).
+	var opErr *net.OpError
+	if errors.As(herr, &opErr) && opErr.Op == "remote error" {
+		return herr.Error(), nil
+	}
+	return "", fmt.Errorf("%s, want the handshake refused with a TLS alert: %w", handshakeFailure(herr), herr)
+}
+
+// handshakeFailure names a handshake failure that carried no TLS alert.
+func handshakeFailure(err error) string {
+	var netErr net.Error
+	var recErr tls.RecordHeaderError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) && netErr.Timeout():
+		return "no answer within the timeout"
+	case errors.As(err, &recErr):
+		return "the server answered with something that is not TLS"
+	case errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET):
+		return "the server closed the connection without a TLS alert"
+	default:
+		return "the handshake failed without a TLS alert"
+	}
 }
 
 // tenantGET fetches /<leaf> through the host address while forcing a

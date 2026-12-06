@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/robsonek/berth/internal/config"
 	"github.com/robsonek/berth/internal/status"
@@ -324,10 +325,12 @@ func TestPlainHTTPRefused(t *testing.T) {
 	}
 }
 
-// TestTLSHandshakeRefused pins the :443 refusal verdict: the handshake must
-// fail before the server presents any certificate (nginx's
-// ssl_reject_handshake), with or without SNI. A presented certificate, a
-// completed handshake and a closed port are not refusals.
+// TestTLSHandshakeRefused pins the :443 refusal verdict: the server must
+// refuse the handshake with a TLS alert before presenting any certificate
+// (nginx's ssl_reject_handshake), with or without SNI. A presented
+// certificate, a completed handshake, a closed port, a silent server, a close
+// without an alert and a non-TLS answer are not refusals, and the error says
+// which one happened.
 func TestTLSHandshakeRefused(t *testing.T) {
 	ctx := context.Background()
 	reject := rejectingTLSServer(t)
@@ -351,11 +354,62 @@ func TestTLSHandshakeRefused(t *testing.T) {
 	if _, err := tlsHandshakeRefused(ctx, closedPort(t), unknownHost); err == nil {
 		t.Error("closed port: got a refusal, want a connect error")
 	}
+
+	plain := httptest.NewServer(http.NotFoundHandler())
+	defer plain.Close()
+	// A short deadline stands in for the probe's own timeout, so the silent
+	// row does not wait the full probeTimeout.
+	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	for _, c := range []struct {
+		name, addr string
+		ctx        context.Context
+		want       string
+	}{
+		{"silent server", silentServer(t), short, "no answer"},
+		{"close without an alert", closingServer(t, false), ctx, "without a TLS alert"},
+		{"reset without an alert", closingServer(t, true), ctx, "without a TLS alert"},
+		{"plaintext answer", plain.Listener.Addr().String(), ctx, "not TLS"},
+	} {
+		if why, err := tlsHandshakeRefused(c.ctx, c.addr, unknownHost); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got (%q, %v), want an error mentioning %q", c.name, why, err, c.want)
+		}
+	}
+}
+
+// silentServer accepts connections on a loopback port and never answers.
+func silentServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conns []net.Conn
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns = append(conns, conn)
+		}
+	}()
+	return ln.Addr().String()
 }
 
 // closingServer accepts one connection on a loopback port, reads the request
 // and closes the connection without answering: with an RST instead of a FIN
-// when reset is set.
+// when reset is set. It drains everything the client sent (until 100 ms of
+// silence) first, because closing with unread input sends an RST anyway.
 func closingServer(t *testing.T, reset bool) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -368,8 +422,13 @@ func closingServer(t *testing.T, reset bool) string {
 		if err != nil {
 			return
 		}
-		buf := make([]byte, 1024)
-		_, _ = conn.Read(buf)
+		buf := make([]byte, 4096)
+		for {
+			_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			if _, err := conn.Read(buf); err != nil {
+				break
+			}
+		}
 		if tc, ok := conn.(*net.TCPConn); ok && reset {
 			_ = tc.SetLinger(0)
 		}
