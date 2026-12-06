@@ -13,16 +13,22 @@ import (
 // can start — at a line start or after `;`, `{` or `}`, so a second directive
 // on the same line is found too — and captures its arguments up to (not
 // including) the terminating semicolon, which stays available as the next
-// directive's boundary. Template actions ({{ … }}) count as arguments.
+// directive's boundary. nginx separates a directive's name and arguments by
+// any whitespace, newlines included, so the scan does too. Template actions
+// ({{ … }}) count as arguments.
 func reNginxDirective(name string) *regexp.Regexp {
-	return regexp.MustCompile(`(?m)(?:^|[;{}])[ \t]*` + name + `[ \t]+([^;]*)`)
+	return regexp.MustCompile(`(?m)(?:^|[;{}])\s*` + name + `\s+([^;]*)`)
 }
 
 func TestReNginxDirectiveFindsEveryDirective(t *testing.T) {
-	src := "    ssl_protocols TLSv1.2 TLSv1.3; ssl_ecdh_curve X25519;\nserver { ssl_ecdh_curve auto; }\n# ssl_ecdh_curve commented;\n"
+	src := "    ssl_protocols TLSv1.2 TLSv1.3; ssl_ecdh_curve X25519;\nserver { ssl_ecdh_curve auto; }\n# ssl_ecdh_curve commented;\n    ssl_ecdh_curve\n        prime256v1;\n"
 	got := reNginxDirective("ssl_ecdh_curve").FindAllStringSubmatch(src, -1)
-	if len(got) != 2 || strings.TrimSpace(got[0][1]) != "X25519" || strings.TrimSpace(got[1][1]) != "auto" {
-		t.Errorf("want [X25519 auto] (a comment is not a directive), got %q", got)
+	var values []string
+	for _, m := range got {
+		values = append(values, strings.TrimSpace(m[1]))
+	}
+	if strings.Join(values, ",") != "X25519,auto,prime256v1" {
+		t.Errorf("want [X25519 auto prime256v1] (a comment is not a directive; a value may follow on the next line), got %q", values)
 	}
 	if p := reNginxDirective("ssl_protocols").FindAllStringSubmatch(src, -1); len(p) != 1 {
 		t.Errorf("want one ssl_protocols, got %q", p)
