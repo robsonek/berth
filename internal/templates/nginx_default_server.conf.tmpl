@@ -2,7 +2,11 @@
 plain HTTP gets 444 (connection closed), TLS gets its handshake refused, so no
 site's certificate is ever presented for a foreign name and the block needs no
 certificate of its own. With HTTP/3 it carries the QUIC listeners and is the
-one listener with `reuseport` on that socket (it is parsed before every vhost). */ -}}
+one listener with `reuseport` on that socket (it is parsed before every vhost).
+As the default server its TLS settings govern the handshake on these sockets,
+so it carries the HTTPS vhost's exact protocol, cipher and session lines (no
+ssl_ecdh_curve, like the vhosts); server_tokens off keeps the version out of
+the 400 nginx answers an HTTP/1.1 request without a Host header with. */ -}}
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -13,6 +17,13 @@ server {
     listen [::]:443 quic reuseport default_server;
 {{- end }}
     server_name _;
+    server_tokens off;
     ssl_reject_handshake on;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
     return 444;
 }

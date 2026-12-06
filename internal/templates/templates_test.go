@@ -2,8 +2,10 @@ package templates
 
 import (
 	"flag"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -195,9 +197,19 @@ func TestDefaultServerRejectsWithoutCertificate(t *testing.T) {
 			"server_name _;",
 			"ssl_reject_handshake on;",
 			"return 444;",
+			// The default server's TLS settings govern the handshake on its
+			// sockets, so it carries the vhosts' exact lines; and an error
+			// page it answers (a 400 for an HTTP/1.1 request without Host)
+			// names no nginx version.
+			"server_tokens off;",
 		} {
 			if !strings.Contains(s, want) {
 				t.Errorf("QUIC=%v: missing %q:\n%s", quic, want, s)
+			}
+		}
+		for _, line := range httpsVhostTLSLines(t) {
+			if !strings.Contains(s, line) {
+				t.Errorf("QUIC=%v: missing the HTTPS vhost's %q:\n%s", quic, line, s)
 			}
 		}
 		for _, banned := range []string{"ssl_certificate", "ssl_ecdh_curve"} {
@@ -214,6 +226,28 @@ func TestDefaultServerRejectsWithoutCertificate(t *testing.T) {
 			t.Errorf("QUIC=false: no QUIC listener expected:\n%s", s)
 		}
 	}
+}
+
+// httpsVhostTLSLines returns the protocol, cipher and session lines of the
+// HTTPS vhost template (every `ssl_` directive except the certificate pair),
+// so the catch-all's copy can never drift from the vhosts'.
+func httpsVhostTLSLines(t *testing.T) []string {
+	t.Helper()
+	src, err := fs.ReadFile(files, "nginx_https.conf.tmpl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, l := range strings.Split(string(src), "\n") {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "ssl_") && !strings.HasPrefix(l, "ssl_certificate") && !slices.Contains(lines, l) {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) < 6 {
+		t.Fatalf("found only %q in the HTTPS vhost template; the scan is not looking where the TLS lines are", lines)
+	}
+	return lines
 }
 
 func TestRenderPHPOpcacheGolden(t *testing.T) {
