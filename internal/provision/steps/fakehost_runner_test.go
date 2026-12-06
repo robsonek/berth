@@ -1804,7 +1804,7 @@ func envLineInSetFixtureKey(cmd string) string {
 }
 
 // answerEnvLineInSet evaluates envLineInSetScript: the lines of the
-// modelled .env that assign KEY in any form (the script's ERE, C-locale
+// modelled .env that assign KEY in any form, a quoted name included (the script's ERE, C-locale
 // [[:space:]] being Go's ASCII class) and the canonical KEY= lines are
 // counted first — fewer canonical lines than assignments: exit 5, silent;
 // more than one KEY= line: exit 4 with the count as the only stdout — then
@@ -1818,7 +1818,8 @@ func (r *recordingRunner) answerEnvLineInSet(path, key string, stdin []byte) bss
 	if !ok {
 		return bssh.Result{ExitCode: 2}
 	}
-	assigns := regexp.MustCompile(`^[[:space:]]*(export[[:space:]]+)?` + regexp.QuoteMeta(key) + `[[:space:]]*=`)
+	q := regexp.QuoteMeta(key)
+	assigns := regexp.MustCompile(`^[[:space:]]*(export[[:space:]]+)?(` + q + `|"` + q + `"|'` + q + `')[[:space:]]*=`)
 	t, n := 0, 0
 	for _, l := range strings.Split(file.content, "\n") {
 		if assigns.MatchString(l) {

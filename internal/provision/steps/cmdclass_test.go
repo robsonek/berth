@@ -144,7 +144,6 @@ func TestClassifyCommandPolicy(t *testing.T) {
 		{"hostnamectl", cmdRejected},
 		{"openssl x509 -checkend 2592000 -noout -in '/etc/ssl/berth/app.example.com/fullchain.pem'", cmdReadOnly}, // selfsigned validity (tls.go)
 		{"grep -m1 '^VERSION_CODENAME=' /etc/os-release", cmdReadOnly},                                            // preflight's codename probe
-		{"grep -m1 '^DB_CONNECTION=' '/var/www/app.example.com/shared/.env'", cmdReadOnly},                        // envDBConnection (database.go)
 		{"grep -r /etc", cmdRejected},        // grep is pinned to the -m1 '^KEY=' probes
 		{"command -v composer", cmdReadOnly}, // composer.Check
 		{"command -v -v", cmdRejected},
@@ -678,7 +677,9 @@ var auditedScripts = map[string]string{
 	// DB pair plus the redis trio). Audited command by command: the C-locale
 	// pin (assignment + export, process-local); `grep -cE` counts the lines
 	// assigning KEY in any phpdotenv form (an ERE anchored at ^ with optional
-	// leading space and `export`; reads its file operand only, explicit exit
+	// leading space, `export` and a quoted name — the single quotes close and
+	// reopen the shell's single-quoted pattern via '\'', which only splices a
+	// literal quote into grep's argument; reads its file operand only, explicit exit
 	// mapping); `grep -c` counts the canonical KEY= lines of the same file;
 	// numeric `[ -lt ]`/`[ -gt ]` tests — fewer canonical lines than
 	// assignments exits 5 printing nothing — and, for a duplicated key,
@@ -998,7 +999,7 @@ func envValueMatchProbeCmd(path, key string) string {
 // envLineInSetProbeCmd mirrors envLineInSetScript's composition
 // (database.go) — a copy on purpose (see auditedScripts and auditedStdin).
 func envLineInSetProbeCmd(path, key string) string {
-	return "LC_ALL=C; export LC_ALL; t=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?" + key + "[[:space:]]*=' " + shQuote(path) + "); s=$?; " +
+	return "LC_ALL=C; export LC_ALL; t=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?(" + key + `|"` + key + `"|'\''` + key + `'\'')[[:space:]]*=' ` + shQuote(path) + "); s=$?; " +
 		"if [ $s -eq 1 ]; then exit 3; elif [ $s -ne 0 ]; then exit 2; fi; " +
 		"n=$(grep -c '^" + key + "=' " + shQuote(path) + "); s=$?; " +
 		"if [ $s -gt 1 ]; then exit 2; fi; " +

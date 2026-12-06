@@ -9,6 +9,7 @@ import (
 
 	"github.com/robsonek/berth/internal/config"
 	dbpkg "github.com/robsonek/berth/internal/database"
+	"github.com/robsonek/berth/internal/provision/steps"
 	bssh "github.com/robsonek/berth/internal/ssh"
 )
 
@@ -60,16 +61,20 @@ func trustedDBConnFor(t *testing.T, srv *config.Server) trustedDBConn {
 // nothing about the app. label prefixes every failure.
 func assertEnvIdentityFidelity(ctx context.Context, t *testing.T, c *bssh.Client, label, envPath string, conn trustedDBConn, dbUser, dbName string) {
 	t.Helper()
-	// DB_CONNECTION may name any of the engine's connections; the first
-	// accepted one ends the search, an I/O failure is never "try the next".
-	connExit := 3
-	for _, want := range conn.conns {
-		if connExit = envFieldExit(ctx, t, c, envPath, "DB_CONNECTION", want); connExit == 0 || connExit == 2 {
-			break
-		}
+	// DB_CONNECTION may name any of the engine's connections, in any quoting
+	// provisioning accepts — judged by the production probe itself, so a
+	// duplicated or non-canonical line fails here exactly as it does there.
+	cmd, stdin, err := steps.EnvConnectionProbe(envPath, conn.conns)
+	if err != nil {
+		t.Fatalf("%s: build the DB_CONNECTION probe: %v", label, err)
 	}
-	if connExit != 0 {
-		fidelityFatal(t, label, "DB_CONNECTION", envPath, strings.Join(conn.conns, " or "), connExit)
+	res, err := c.Run(ctx, cmd, stdin)
+	if err != nil {
+		t.Fatalf("%s: probe DB_CONNECTION in %s: %v", label, envPath, err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("%s: live DB_CONNECTION in %s is not one of the trusted connections %q (probe exit %d: %s) — the app connects elsewhere than berth believes",
+			label, envPath, conn.conns, res.ExitCode, envConnectionExitMeaning(res.ExitCode))
 	}
 	for _, f := range [][2]string{
 		{"DB_HOST", conn.host},
@@ -91,6 +96,27 @@ func assertEnvIdentityFidelity(ctx context.Context, t *testing.T, c *bssh.Client
 	} else if exit != 3 {
 		t.Fatalf("%s: %s carries a DB_SOCKET line but the engine connects over TCP (probe exit %d: %s, want 3 = key absent) — the app connects elsewhere than berth believes",
 			label, envPath, exit, envExitMeaning(exit))
+	}
+}
+
+// envConnectionExitMeaning names steps.EnvConnectionProbe's exit codes for
+// failure messages, so an I/O failure never reads as a disagreement.
+func envConnectionExitMeaning(exit int) string {
+	switch exit {
+	case 0:
+		return "accepted"
+	case 1:
+		return "one line naming another connection"
+	case 2:
+		return "I/O error reading the file"
+	case 3:
+		return "no DB_CONNECTION line"
+	case 4:
+		return "DB_CONNECTION on more than one line"
+	case 5:
+		return "DB_CONNECTION assigned in a non-canonical form"
+	default:
+		return "undocumented exit"
 	}
 }
 

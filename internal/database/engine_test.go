@@ -18,8 +18,8 @@ func TestServerPackageTracksMajor(t *testing.T) {
 }
 
 // EnvConnections is what an existing shared/.env may carry as DB_CONNECTION:
-// MariaDB accepts Laravel's dedicated mariadb connection (seeded since
-// v1.4.0) and the mysql one older seeds wrote — both reach the same server —
+// MariaDB accepts Laravel's dedicated mariadb connection (what berth seeds)
+// and the mysql one earlier releases seeded — both reach the same server —
 // while Postgres accepts pgsql only. The first entry must be the connection
 // EnvConnection seeds, or a fresh seed would be refused on the next run.
 func TestEnvConnectionsAcceptTheSeedFirst(t *testing.T) {

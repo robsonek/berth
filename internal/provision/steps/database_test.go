@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -122,6 +123,16 @@ func TestDatabaseApplyGeneratesPersistsAndEnsures(t *testing.T) {
 	body := string(writtenContent(f, envPath(s)))
 	if body == "" {
 		t.Fatal("shared/.env was not written")
+	}
+	// The MariaDB engine seeds Laravel's dedicated mariadb connection, once.
+	var conn []string
+	for _, l := range strings.Split(body, "\n") {
+		if strings.HasPrefix(l, "DB_CONNECTION=") {
+			conn = append(conn, l)
+		}
+	}
+	if len(conn) != 1 || conn[0] != "DB_CONNECTION=mariadb" {
+		t.Errorf("seeded DB_CONNECTION lines = %q, want exactly [DB_CONNECTION=mariadb]", conn)
 	}
 	var seed string
 	for _, c := range callCmds(f) {
@@ -1664,9 +1675,8 @@ func TestDatabaseCheckFailsLoudlyOnEngineEnvConflict(t *testing.T) {
 	chdirTemp(t)          // Check preflight-reads the local secret cache
 	s := databaseServer() // engine mariadb -> accepts DB_CONNECTION=mariadb or mysql
 	f := bssh.NewFakeRunner()
-	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})                                                     // .env present
-	f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 1})                                    // one line, not accepted...
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=pgsql\n"}) // ...read back for the error
+	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env present
+	stubEnvConnectionSelects(f, envPath(s), s, "pgsql")            // one line, another engine's connection
 	_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil {
 		t.Fatal("expected a loud error when DB_CONNECTION disagrees with database.engine")
@@ -1683,8 +1693,7 @@ func TestDatabaseCheckConflictGuardIgnoresForce(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 1})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=pgsql\n"})
+	stubEnvConnectionSelects(f, envPath(s), s, "pgsql") // one line, another engine's connection
 	_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{Force: true}, s, f)
 	if err == nil || !strings.Contains(err.Error(), "DB_CONNECTION") {
 		t.Fatalf("Check() = %v; --force must not override the engine/env conflict guard", err)
@@ -1710,8 +1719,7 @@ func TestDatabaseCheckFailsLoudlyOnEngineEnvConflictPostgres(t *testing.T) {
 	for _, conn := range []string{"mysql", "mariadb"} {
 		f := bssh.NewFakeRunner()
 		f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-		f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 1})
-		f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=" + conn + "\n"})
+		stubEnvConnectionSelects(f, envPath(s), s, conn) // one line, another engine's connection
 		_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{}, s, f)
 		if err == nil || !strings.Contains(err.Error(), "has DB_CONNECTION="+conn) || !strings.Contains(err.Error(), "expects DB_CONNECTION=pgsql:") {
 			t.Fatalf("Check() with %s = %v, want a conflict naming %s and the expected pgsql", conn, err, conn)
@@ -1752,6 +1760,49 @@ func TestAssertEnvEngineMatchSendsTheEngineAcceptSet(t *testing.T) {
 				t.Errorf("probe stdin = %q, want %q", stdin, want)
 			}
 		})
+	}
+}
+
+// On a mismatch the connection is identified on the host, never read back:
+// the probes after the engine's accept set carry one Laravel connection
+// each, skipping the engine's own, and a value that is none of them is
+// reported without being shown (it could be anything, a credential-bearing
+// URL included).
+func TestAssertEnvEngineMatchNeverReadsTheValue(t *testing.T) {
+	s := databaseServer()
+	conns := []string{"mariadb", "mysql"}
+	f := bssh.NewFakeRunner()
+	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
+	stubEnvConnectionSelects(f, envPath(s), s, "")
+	err := assertEnvEngineMatch(context.Background(), f, s, s.Sites[0], conns)
+	if err == nil {
+		t.Fatal("an unrecognised DB_CONNECTION must be refused")
+	}
+	for _, want := range []string{"names none of Laravel's database connections (sqlite, mysql, mariadb, pgsql, sqlsrv; the value is not shown)", "expects DB_CONNECTION=mariadb (or mysql)", "--force does not override"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should mention %q", err, want)
+		}
+	}
+	var stdins []string
+	for _, c := range f.Calls() {
+		if c.Cmd == envLineInSetScript(envPath(s), dbConnectionKey) {
+			stdins = append(stdins, string(c.Stdin))
+			continue
+		}
+		if c.Cmd != "test -e "+shQuote(envPath(s)) {
+			t.Errorf("unexpected command %q: only the exit-code probe may touch the .env", c.Cmd)
+		}
+	}
+	forms := func(cs ...string) string {
+		b, err := envAcceptStdin(envConnectionAccept(cs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	want := []string{forms("mariadb", "mysql"), forms("sqlite"), forms("pgsql"), forms("sqlsrv")}
+	if strings.Join(stdins, "|") != strings.Join(want, "|") {
+		t.Errorf("probe stdins = %q, want %q", stdins, want)
 	}
 }
 
@@ -1815,6 +1866,7 @@ func TestEnvConnectionProbeShellVerdicts(t *testing.T) {
 		{"duplicate-even-if-both-accepted", "DB_CONNECTION=mariadb\nDB_CONNECTION=mysql\n", 4},
 		{"export", "export DB_CONNECTION=mariadb\n", 5},
 		{"spaces-around-equals", "DB_CONNECTION = mariadb\n", 5},
+		{"canonical-then-quoted-name", "DB_CONNECTION=mariadb\n'DB_CONNECTION'=pgsql\n", 5},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if err := os.WriteFile(env, []byte(c.file), 0o600); err != nil {
@@ -1832,8 +1884,7 @@ func TestDatabaseApplyFailsOnEngineEnvConflictBeforeMutating(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env exists
-	f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 1})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=pgsql\n"})
+	stubEnvConnectionSelects(f, envPath(s), s, "pgsql")            // one line, another engine's connection
 	// NOTE: apt install is deliberately NOT stubbed — the guard must fire before it.
 	err := Database(secret.NewRedactor()).Apply(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil || !strings.Contains(err.Error(), "DB_CONNECTION") {
@@ -1860,10 +1911,9 @@ func TestDatabaseApplyPreScansAllSitesBeforeMutating(t *testing.T) {
 	}
 	env0, env1 := "/var/www/one/shared/.env", "/var/www/two/shared/.env"
 	f := bssh.NewFakeRunner()
-	f.On("test -e "+shQuote(env0), bssh.Result{ExitCode: 1})                                                     // first site: no .env -> guard passes
-	f.On("test -e "+shQuote(env1), bssh.Result{ExitCode: 0})                                                     // second site: .env exists...
-	f.On(envLineInSetScript(env1, dbConnectionKey), bssh.Result{ExitCode: 1})                                    // ...one line, not accepted...
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(env1), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=pgsql\n"}) // ...conflicts
+	f.On("test -e "+shQuote(env0), bssh.Result{ExitCode: 1}) // first site: no .env -> guard passes
+	f.On("test -e "+shQuote(env1), bssh.Result{ExitCode: 0}) // second site: .env exists...
+	stubEnvConnectionSelects(f, env1, s, "pgsql")            // one line, another engine's connection
 	err := Database(secret.NewRedactor()).Apply(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil || !strings.Contains(err.Error(), "two.example.com") {
 		t.Fatalf("Apply() = %v, want the conflict error naming the second site", err)
@@ -1928,7 +1978,6 @@ func TestDatabaseApplyRecoversAppKeyFromCache(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 1}) // no .env -> re-seed path
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 1})
 	stubClientAuthAbsent(f, s, ".my.cnf")
 	stubEnvSeed(f, s)
 	stubClientAuthSeed(f, s, ".my.cnf")
@@ -1949,7 +1998,6 @@ func TestDatabaseApplyCachesGeneratedAppKey(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 1})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 1})
 	stubClientAuthAbsent(f, s, ".my.cnf")
 	stubEnvSeed(f, s)
 	stubClientAuthSeed(f, s, ".my.cnf")
@@ -2032,7 +2080,6 @@ func TestDatabaseApplyRejectsMalformedCachedAppKey(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 1})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 1})
 	err := Database(secret.NewRedactor()).Apply(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil || !strings.Contains(err.Error(), "malformed") {
 		t.Fatalf("Apply() = %v, want a malformed-cached-APP_KEY refusal", err)
@@ -2192,6 +2239,31 @@ func stubEnvEngineMatch(f *bssh.FakeRunner, s *config.Server) {
 	}
 }
 
+// stubEnvConnectionSelects models a shared/.env at path whose one canonical
+// DB_CONNECTION line selects the Laravel connection sel (none of them when
+// sel is ""): assertEnvEngineMatch's first probe (the engine's accept set)
+// fails, then it probes laravelConnections in order, skipping the engine's
+// own, and sel is the first to match. Every probe is the same command (only
+// the stdin differs), so the verdicts are a sequence.
+func stubEnvConnectionSelects(f *bssh.FakeRunner, path string, s *config.Server, sel string) {
+	eng, err := dbpkg.Get(s.Database.Engine)
+	if err != nil {
+		panic(err)
+	}
+	seq := []bssh.Result{{ExitCode: 1}}
+	for _, c := range laravelConnections {
+		if slices.Contains(eng.EnvConnections(), c) {
+			continue
+		}
+		if c == sel {
+			seq = append(seq, bssh.Result{})
+			break
+		}
+		seq = append(seq, bssh.Result{ExitCode: 1})
+	}
+	f.OnSeq(envLineInSetScript(path, dbConnectionKey), seq...)
+}
+
 // stubBerthEnvKeys stubs every envLineInSetScript probe assertEnvBerthKeys
 // issues for every site of s as agreeing (exit 0: the live line is one berth
 // accepts). Callers override individual keys with their own On() AFTER this
@@ -2278,6 +2350,15 @@ func TestEnvLineInSetScriptRealShell(t *testing.T) {
 		{"export-longer-key-is-ignored", "DB_URL", "export DB_URL_BACKUP=x\n", 3},
 		{"export-glued-is-another-key", "DB_URL", "exportDB_URL=x\n", 3},
 		{"canonical-beside-ignored-forms", "DB_USERNAME", "#export DB_USERNAME=x\nDB_USERNAME_OLD = y\nDB_USERNAME=appuser\n", 0},
+		// phpdotenv strips matching quotes from a key name, so a quoted name
+		// assigns the key too (a later line wins in Laravel).
+		{"double-quoted-name", "DB_USERNAME", `"DB_USERNAME"=appuser` + "\n", 5},
+		{"single-quoted-name", "DB_USERNAME", "'DB_USERNAME'=appuser\n", 5},
+		{"export-quoted-name", "DB_URL", `export "DB_URL"=x` + "\n", 5},
+		{"quoted-name-spaces-around-equals", "DB_USERNAME", "'DB_USERNAME' = other\n", 5},
+		{"canonical-then-quoted-name", "DB_USERNAME", "DB_USERNAME=appuser\n\"DB_USERNAME\"=other\n", 5},
+		{"unbalanced-quote-is-not-the-key", "DB_URL", `"DB_URL=x` + "\n", 3},
+		{"quoted-longer-key-is-ignored", "DB_URL", `"DB_URL_OLD"=x` + "\n", 3},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -2455,7 +2536,7 @@ func TestEnvLineInSetExitMap(t *testing.T) {
 	if !errors.As(err, &nc) || nc.Key != "DB_USERNAME" || nc.Path != sharedEnvPath(site) || nc.Canonical != "DB_USERNAME=appuser" || match || !present {
 		t.Fatalf("exit 5: got (%v, %v, %#v), want (false, true, envNonCanonicalKeyError{DB_USERNAME, %s, DB_USERNAME=appuser})", match, present, err, sharedEnvPath(site))
 	}
-	if want := "DB_USERNAME is assigned in a form berth cannot verify in " + sharedEnvPath(site) + " (export, leading space or spaces around =); write it as DB_USERNAME=appuser"; err.Error() != want {
+	if want := "DB_USERNAME is assigned in a form berth cannot verify in " + sharedEnvPath(site) + " (export, a quoted name, leading space or spaces around =); write it as DB_USERNAME=appuser"; err.Error() != want {
 		t.Errorf("non-canonical error = %q, want %q", err, want)
 	}
 	// A count the script cannot have printed is a hard probe error — not a
@@ -2525,8 +2606,8 @@ func TestAssertEnvBerthKeysRefusesNonCanonicalForms(t *testing.T) {
 		t.Fatal("want one error naming the non-canonical keys, the duplicate and the mismatch")
 	}
 	for _, want := range []string{
-		"DB_USERNAME is assigned in a form berth cannot verify in " + envPath(s) + " (export, leading space or spaces around =); write it as DB_USERNAME=appuser",
-		"DB_URL is assigned in a form berth cannot verify in " + envPath(s) + " (export, leading space or spaces around =); write it as DB_URL=",
+		"DB_USERNAME is assigned in a form berth cannot verify in " + envPath(s) + " (export, a quoted name, leading space or spaces around =); write it as DB_USERNAME=appuser",
+		"DB_URL is assigned in a form berth cannot verify in " + envPath(s) + " (export, a quoted name, leading space or spaces around =); write it as DB_URL=",
 		"REDIS_PASSWORD appears 2 times in " + envPath(s) + "; keep exactly one line",
 		"expected REDIS_HOST=" + valkeySocketPath(site.Domain),
 		"--force does not override this check",

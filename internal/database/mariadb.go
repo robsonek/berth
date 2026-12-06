@@ -32,7 +32,7 @@ func (MariaDB) EnvConnection() (driver, host, port, socket string) {
 }
 
 // EnvConnections accepts the mariadb connection berth seeds and the mysql one
-// seeds before v1.4.0 wrote: both reach the same server over the same socket,
+// earlier releases seeded: both reach the same server over the same socket,
 // only Laravel's SQL grammar differs.
 func (MariaDB) EnvConnections() []string { return []string{"mariadb", "mysql"} }
 
