@@ -491,15 +491,22 @@ func stubLookupHost(t *testing.T, table map[string][]string) {
 	t.Cleanup(func() { lookupHost = orig })
 }
 
-// TestUnresolvedName mirrors the tls step's DNS gate (steps.dnsPointsAtHost):
-// a name passes when it is the host itself or shares an address with it.
+// TestUnresolvedName mirrors the tls step's DNS gate for an alias group
+// (steps.aliasDNSGate): a name passes when it is the host itself, or when
+// one of its addresses is the host's and every other address of a family
+// the host resolves to is the host's too; an address of a family the host
+// has none of cannot be checked and does not refuse the name.
 func TestUnresolvedName(t *testing.T) {
 	stubLookupHost(t, map[string][]string{
 		"host.example.com":     {"203.0.113.10"},
+		"dual.example.com":     {"203.0.113.10", "2001:db8::10"},
 		"203.0.113.10":         {"203.0.113.10"},
 		"shop.example.net":     {"203.0.113.10"},
-		"www.shop.example.net": {"203.0.113.11", "203.0.113.10"},
+		"www.shop.example.net": {"203.0.113.10", "2001:db8::10"},
+		"stray.example.net":    {"203.0.113.10", "2001:db8::99"},
+		"other.example.net":    {"203.0.113.11", "203.0.113.10"},
 		"away.example.org":     {"203.0.113.99"},
+		"only-v6.example.org":  {"2001:db8::10"},
 	})
 	cases := []struct {
 		name  string
@@ -507,12 +514,16 @@ func TestUnresolvedName(t *testing.T) {
 		host  string
 		want  string
 	}{
-		{"all-resolve-to-host", []string{"shop.example.net", "www.shop.example.net"}, "host.example.com", ""},
+		{"all-resolve-to-host", []string{"shop.example.net", "www.shop.example.net"}, "dual.example.com", ""},
 		{"host-is-an-ip", []string{"shop.example.net"}, "203.0.113.10", ""},
 		{"name-is-the-host", []string{"host.example.com"}, "host.example.com", ""},
 		{"one-points-elsewhere", []string{"shop.example.net", "away.example.org"}, "host.example.com", "away.example.org"},
 		{"one-does-not-resolve", []string{"missing.example.net", "shop.example.net"}, "host.example.com", "missing.example.net"},
 		{"host-does-not-resolve", []string{"shop.example.net"}, "gone.example.org", "shop.example.net"},
+		{"stray-a-beside-the-host", []string{"other.example.net"}, "host.example.com", "other.example.net"},
+		{"stray-aaaa-on-a-dual-stack-host", []string{"shop.example.net", "stray.example.net"}, "dual.example.com", "stray.example.net"},
+		{"aaaa-on-a-v4-only-host-cannot-be-checked", []string{"stray.example.net"}, "host.example.com", ""},
+		{"only-an-uncheckable-family", []string{"only-v6.example.org"}, "host.example.com", "only-v6.example.org"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -690,6 +701,29 @@ func TestStatusAliasProblems(t *testing.T) {
 			}
 			if c.wantNoteName != "" && !slices.ContainsFunc(notes, func(n string) bool { return strings.Contains(n, c.wantNoteName) }) {
 				t.Errorf("notes = %q, want one mentioning %q", notes, c.wantNoteName)
+			}
+		})
+	}
+}
+
+// TestSameDNSNames: an alias group's certificate must name exactly the
+// group's names — order and repeats aside, nothing missing, nothing extra.
+func TestSameDNSNames(t *testing.T) {
+	cases := []struct {
+		name      string
+		got, want []string
+		same      bool
+	}{
+		{"equal", []string{"shop.example.net", "www.shop.example.net"}, []string{"shop.example.net", "www.shop.example.net"}, true},
+		{"order", []string{"www.shop.example.net", "shop.example.net"}, []string{"shop.example.net", "www.shop.example.net"}, true},
+		{"missing", []string{"shop.example.net"}, []string{"shop.example.net", "www.shop.example.net"}, false},
+		{"extra", []string{"shop.example.net", "app.example.com"}, []string{"shop.example.net"}, false},
+		{"none", nil, []string{"shop.example.net"}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := sameDNSNames(c.got, c.want); got != c.same {
+				t.Errorf("sameDNSNames(%v, %v) = %v, want %v", c.got, c.want, got, c.same)
 			}
 		})
 	}

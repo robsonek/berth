@@ -213,21 +213,28 @@ func namedByConfig(srv *config.Server, name string) bool {
 // stub DNS.
 var lookupHost = net.LookupHost
 
-// unresolvedName mirrors the tls step's DNS gate (steps.dnsPointsAtHost)
-// over a list of names: it returns the first name that neither equals host
-// nor shares an address with it, or "" when every name points at the host.
-// A lookup failure on either side counts as not pointing, as in the step.
+// unresolvedName mirrors the tls step's DNS gate for an alias group
+// (steps.aliasDNSGate) over its names: it returns the first name the gate
+// refuses, or "" when the group passes. A name equal to host passes;
+// otherwise it must resolve, one of its addresses must be the host's, and
+// every other address of a family the host resolves to (IPv4, IPv6) must be
+// the host's too. An address of a family the host has none of cannot be
+// checked and does not refuse the name (the step warns about it). A lookup
+// failure on either side refuses the name, as in the step.
 func unresolvedName(names []string, host string) string {
-	var hostAddrs map[string]bool
+	var hostAddrs, hostFamilies map[string]bool
 	for _, name := range names {
 		if name == host {
 			continue
 		}
 		if hostAddrs == nil {
-			hostAddrs = map[string]bool{}
+			hostAddrs, hostFamilies = map[string]bool{}, map[string]bool{}
 			if addrs, err := lookupHost(host); err == nil {
 				for _, a := range addrs {
-					hostAddrs[a] = true
+					hostAddrs[canonicalAddr(a)] = true
+					if fam := addrFamily(a); fam != "" {
+						hostFamilies[fam] = true
+					}
 				}
 			}
 		}
@@ -235,24 +242,76 @@ func unresolvedName(names []string, host string) string {
 		if err != nil {
 			return name
 		}
-		points := false
+		onHost := false
 		for _, a := range addrs {
-			if hostAddrs[a] {
-				points = true
+			if hostAddrs[canonicalAddr(a)] {
+				onHost = true
 				break
 			}
 		}
-		if !points {
+		if !onHost {
 			return name
+		}
+		for _, a := range addrs {
+			if hostAddrs[canonicalAddr(a)] {
+				continue
+			}
+			if fam := addrFamily(a); fam == "" || hostFamilies[fam] {
+				return name
+			}
 		}
 	}
 	return ""
 }
 
+// canonicalAddr and addrFamily mirror the tls step's helpers: one spelling
+// per address, and its family ("" for a value that is no IP).
+func canonicalAddr(a string) string {
+	if ip := net.ParseIP(a); ip != nil {
+		return ip.String()
+	}
+	return a
+}
+
+func addrFamily(a string) string {
+	ip := net.ParseIP(a)
+	switch {
+	case ip == nil:
+		return ""
+	case ip.To4() != nil:
+		return "IPv4"
+	default:
+		return "IPv6"
+	}
+}
+
+// sameDNSNames reports whether a certificate's DNS names and an alias
+// group's names are the same set — order and repeats aside, nothing
+// missing and nothing extra: one certificate per group, naming exactly it.
+func sameDNSNames(got, want []string) bool {
+	set := func(names []string) map[string]bool {
+		m := make(map[string]bool, len(names))
+		for _, n := range names {
+			m[strings.ToLower(n)] = true
+		}
+		return m
+	}
+	g, w := set(got), set(want)
+	if len(g) != len(w) {
+		return false
+	}
+	for n := range w {
+		if !g[n] {
+			return false
+		}
+	}
+	return true
+}
+
 // certAbsenceExplained reports whether a missing certificate for an alias
 // group is legitimate, and why: on a skip-ssl run nothing issues one, and the
-// tls step skips a Let's Encrypt group with a warning while any of its names
-// does not resolve to the host. A self-signed group needs no DNS, so after a
+// tls step skips a Let's Encrypt group with a warning while its DNS check
+// refuses one of its names (unresolvedName). A self-signed group needs no DNS, so after a
 // TLS run its absence is never explained.
 func certAbsenceExplained(u config.CertUnit, host string, skipSSL bool) (why string, ok bool) {
 	if skipSSL {
@@ -260,7 +319,7 @@ func certAbsenceExplained(u config.CertUnit, host string, skipSSL bool) (why str
 	}
 	if u.Mode == "letsencrypt" {
 		if name := unresolvedName(u.Names, host); name != "" {
-			return fmt.Sprintf("%s does not resolve to %s, so the tls step skips the group", name, host), true
+			return fmt.Sprintf("the tls step's DNS check refuses %s for %s, so the step skips the group", name, host), true
 		}
 	}
 	return "", false

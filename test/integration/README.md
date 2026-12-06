@@ -34,14 +34,17 @@ vhost is the site's own.
 Each group is probed on the scheme its own certificate state serves: HTTPS
 once the group's certificate exists on the host, otherwise HTTP (the group's
 HTTP-only server block). Over HTTPS the certificate must be valid for that
-name, and the key exchange must be the hybrid post-quantum group over TLS
-1.3, as for the site's own domain. Trust follows the group's effective mode,
+name and name exactly the group's names, nothing more and nothing less, and
+the key exchange must be the hybrid post-quantum group over TLS 1.3, as for
+the site's own domain. Trust follows the group's effective mode,
 not the site's: a self-signed group skips CA verification, and a Let's
 Encrypt group is verified on an unflagged `BERTH_TEST_SKIP_SSL=false` run.
 
 A group without a certificate is logged, not failed, in two cases: a run
-that skipped TLS, and a Let's Encrypt group with a name that does not
-resolve to the host (the `tls` step skips such a group with a warning). After
+that skipped TLS, and a Let's Encrypt group with a name the `tls` step's DNS
+check refuses (the step skips such a group with a warning): a name that does
+not resolve to the host, or one that also resolves to an address of the
+host's IPv4 or IPv6 family that is not the host's. After
 a TLS run, any other group without a certificate fails the test.
 
 The `berth status` check covers the groups too. Each site must list exactly
@@ -54,9 +57,9 @@ cases above.
 With `nginx.reject_unknown_hosts: true`, the test checks the catch-all
 default server through the host address:
 
-- On :80, a request with `Host: unknown.invalid`, and one with no `Host`
-  header, must have the connection closed without any response
-  (`return 444`).
+- On :80, a request with `Host: unknown.invalid`, and an HTTP/1.0 request
+  with no `Host` header, must have the connection closed without any
+  response (`return 444`).
 - On :443, a TLS handshake with SNI `unknown.invalid`, and one with no SNI,
   must be refused with a TLS alert before the server presents any
   certificate (`ssl_reject_handshake`). A closed port, no answer, a close
@@ -66,8 +69,8 @@ The catch-all refuses the bare-address probes (`GET http://<host>/` and its
 HTTPS twin) by design. They are skipped unless `host` itself is a site domain
 or an alias name.
 
-HTTP/3 is not covered, because the test has no QUIC client. Check the QUIC
-listener by hand at the live gate, with a curl built with HTTP/3:
+The test has no QUIC client, so check the QUIC listener by hand, with a curl
+built with HTTP/3:
 
 ```bash
 curl -v --http3-only -k --resolve unknown.invalid:443:203.0.113.10 https://unknown.invalid/

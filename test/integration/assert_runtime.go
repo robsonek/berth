@@ -325,7 +325,7 @@ func assertSiteServesOwnContent(ctx context.Context, t *testing.T, c *bssh.Clien
 	marker := tenantMarker(site)
 	leaf, cleanup := stageTenantPHP(ctx, t, c, srv, site, "<?php echo '"+marker+"';\n")
 	defer cleanup()
-	assertServesMarker(ctx, t, srv, site.Domain, site.Domain, useHTTPS, insecureTLS, leaf, marker)
+	assertServesMarker(ctx, t, srv, site.Domain, site.Domain, useHTTPS, insecureTLS, leaf, marker, nil)
 }
 
 // tenantMarker is the tenant-unique body a site's staged probe echoes.
@@ -336,9 +336,11 @@ func tenantMarker(site config.Site) string { return "berth-tenant-" + config.Poo
 // and marker back. Over TLS the peer certificate must be valid for host,
 // proving SNI selected that name's certificate (berth's self-signed certs
 // carry every name as a SAN, so this holds under insecureTLS too), and the
-// key exchange must be the hybrid post-quantum group over TLS 1.3. label
-// prefixes every failure.
-func assertServesMarker(ctx context.Context, t *testing.T, srv *config.Server, label, host string, useHTTPS, insecureTLS bool, leaf, marker string) {
+// key exchange must be the hybrid post-quantum group over TLS 1.3. A
+// non-nil certNames additionally requires the leaf certificate's DNS names
+// to be exactly that set (an alias group's certificate names its group and
+// nothing else). label prefixes every failure.
+func assertServesMarker(ctx context.Context, t *testing.T, srv *config.Server, label, host string, useHTTPS, insecureTLS bool, leaf, marker string, certNames []string) {
 	t.Helper()
 	resp, err := tenantGET(ctx, srv, host, useHTTPS, insecureTLS, leaf, nil)
 	if err != nil {
@@ -355,8 +357,13 @@ func assertServesMarker(ctx context.Context, t *testing.T, srv *config.Server, l
 	if useHTTPS {
 		if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
 			t.Errorf("%s: no TLS peer certificate", label)
-		} else if err := resp.TLS.PeerCertificates[0].VerifyHostname(host); err != nil {
-			t.Errorf("%s: SNI served a certificate not valid for the domain: %v", label, err)
+		} else {
+			leafCert := resp.TLS.PeerCertificates[0]
+			if err := leafCert.VerifyHostname(host); err != nil {
+				t.Errorf("%s: SNI served a certificate not valid for the domain: %v", label, err)
+			} else if certNames != nil && !sameDNSNames(leafCert.DNSNames, certNames) {
+				t.Errorf("%s: the certificate names %v, want exactly the group's %v", label, leafCert.DNSNames, certNames)
+			}
 		}
 		// The key exchange must be the hybrid post-quantum group: berth's
 		// vhosts set no ssl_ecdh_curve, so nginx uses OpenSSL's default list,
@@ -375,8 +382,9 @@ func assertServesMarker(ctx context.Context, t *testing.T, srv *config.Server, l
 // SNI over TLS), so the answer proves both the routing and the site's own
 // pool. Each group is probed on the scheme ITS certificate state serves and
 // trusted per ITS effective mode (unitHTTPSProbe); over TLS the peer
-// certificate must be valid for that very name and the key exchange the
-// hybrid post-quantum group (assertServesMarker).
+// certificate must be valid for that very name, its DNS names must be
+// exactly the group's (one certificate per group, never shared), and the
+// key exchange the hybrid post-quantum group (assertServesMarker).
 //
 // A group of an SSL site without a certificate keeps its HTTP-only server
 // block, so it is probed over HTTP. That absence is legitimate only on a
@@ -402,7 +410,7 @@ func assertAliasesServeSiteContent(ctx context.Context, t *testing.T, c *bssh.Cl
 			}
 		}
 		for _, name := range u.Names {
-			assertServesMarker(ctx, t, srv, site.Domain+" alias "+name, name, useHTTPS, insecureTLS, leaf, marker)
+			assertServesMarker(ctx, t, srv, site.Domain+" alias "+name, name, useHTTPS, insecureTLS, leaf, marker, u.Names)
 		}
 	}
 }
@@ -417,9 +425,9 @@ const unknownHost = "unknown.invalid"
 // (return 444 closes the connection), and on :443 a TLS handshake with an
 // unknown SNI — or with no SNI, as a scan by bare address sends — is refused
 // with a TLS alert before the server presents any certificate
-// (ssl_reject_handshake). HTTP/3 is not checked here: the module has no QUIC
-// client, and the live gate checks the QUIC listener with curl. A no-op
-// without the knob.
+// (ssl_reject_handshake). HTTP/3 is not probed here, since the module has no
+// QUIC client: check the QUIC listener by hand with curl (see README.md). A
+// no-op without the knob.
 func assertUnknownHostRefused(ctx context.Context, t *testing.T, srv *config.Server) {
 	t.Helper()
 	if !srv.Nginx.RejectUnknownHosts {
