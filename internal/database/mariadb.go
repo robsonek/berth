@@ -25,10 +25,16 @@ func (MariaDB) ServerPackageTracksMajor() bool { return false }
 // UpstreamRepo is mariadb.org's 12.3 LTS repository.
 func (MariaDB) UpstreamRepo() (apt.Repo, bool) { return apt.MariaDBOrg(), true }
 
-// EnvConnection is Laravel's MySQL driver over the local unix socket.
+// EnvConnection is Laravel's dedicated MariaDB connection (Laravel 11+) over
+// the local unix socket.
 func (MariaDB) EnvConnection() (driver, host, port, socket string) {
-	return "mysql", "localhost", "3306", "/run/mysqld/mysqld.sock"
+	return "mariadb", "localhost", "3306", "/run/mysqld/mysqld.sock"
 }
+
+// EnvConnections accepts the mariadb connection berth seeds and the mysql one
+// earlier releases seeded: both reach the same server over the same socket,
+// only Laravel's SQL grammar differs.
+func (MariaDB) EnvConnections() []string { return []string{"mariadb", "mysql"} }
 
 // runSQL pipes a statement to the local socket as root (unix_socket auth on Debian).
 func runSQL(ctx context.Context, r bssh.Runner, sql string) error {

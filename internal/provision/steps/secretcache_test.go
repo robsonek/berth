@@ -48,7 +48,7 @@ func TestDatabaseCheckReadsCacheByIDAndVerifiesEndpoint(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	f.On("dpkg -s mariadb-server", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
 	f.On("test -e "+shQuote(s.Sites[0].DeployPath+"/shared/.env"), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(s.Sites[0].DeployPath+"/shared/.env"), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	f.On(envLineInSetScript(s.Sites[0].DeployPath+"/shared/.env", dbConnectionKey), bssh.Result{})
 	_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil || !strings.Contains(err.Error(), "2222") {
 		t.Fatalf("Check must refuse a mismatched envelope naming the bound endpoint; got %v", err)

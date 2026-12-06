@@ -11,6 +11,8 @@ separate deployer ([Deployer PHP](https://deployer.org)) to ship code.
 A *berth* is the prepared place where a vessel docks: berth readies the server,
 then the deployer brings the code alongside.
 
+berth targets Laravel 13. The `shared/.env` it seeds for a site selects Laravel's own connection for the configured engine — `mariadb` (the dedicated MariaDB connection Laravel has shipped since version 11) or `pgsql` — so production generates the same SQL as tests that run on that connection.
+
 ## Install
 
 Prebuilt binaries are published for Linux, macOS, and Windows (amd64/arm64) on
@@ -1536,6 +1538,7 @@ what berth provisions for the site, and stops the run when it does not:
 
 | Key | Expected value |
 | --- | --- |
+| `DB_CONNECTION` | a connection of the configured engine — with MariaDB `mariadb` (what berth seeds) or `mysql` (what earlier releases seeded; both reach the same server, but Laravel generates different SQL for each and keeps a separate schema dump per connection), with PostgreSQL `pgsql`. Another value means the app talks to an engine berth does not provision while backups dump the configured one |
 | `DB_DATABASE` | the site's `database.name` |
 | `DB_USERNAME` | the site's `database.user` |
 | `DB_URL` | absent or empty (`DB_URL=`, `""`, `''`, `null` or `(null)`) — Laravel lets a URL override the keys above |
@@ -1551,21 +1554,7 @@ seeds the file and never checked afterwards, so an existing host gains them
 by hand (`REDIS_QUEUE_HOST=/run/berth-valkey/<pool>/queue.sock`,
 `REDIS_QUEUE_PORT=0`).
 
-A value may be written unquoted, in double quotes or in single quotes
-(`DB_USERNAME=appuser`, `DB_USERNAME="appuser"` and `DB_USERNAME='appuser'`
-all match). Each of these keys must appear on at most one line: a key that
-appears more than once is refused whatever the values, because a correct
-line must not vouch for a duplicate the application may read instead (the
-error says `<KEY> appears <N> times in <path>; keep exactly one line`).
-A line that assigns one of these keys in another form phpdotenv reads
-(`export KEY=…`, leading whitespace, or spaces around `=`) is refused too,
-since berth cannot verify it: write the key as the canonical `KEY=value` line.
-Trailing whitespace is ignored. `DB_URL`, `REDIS_PASSWORD`, `REDIS_URL` and
-`REDIS_CLIENT` may be missing; any other key that is missing counts as a
-mismatch. The error lists every problem at once — each
-duplicated key, and each disagreeing key with the line berth expects — and
-never prints the file's current values. `--force` does not override this
-check: edit the file and run again.
+A value may be written unquoted, in double quotes or in single quotes (`DB_USERNAME=appuser`, `DB_USERNAME="appuser"` and `DB_USERNAME='appuser'` all match). Each of these keys must appear on at most one line: a key that appears more than once is refused whatever the values, because a correct line must not vouch for a duplicate the application may read instead (the error says `<KEY> appears <N> times in <path>; keep exactly one line`). A line that assigns one of these keys in another form phpdotenv reads (`export KEY=…`, a quoted name such as `"KEY"=…`, the bare name without `=` (which clears the key), leading whitespace, or spaces around `=`) is refused too, since berth cannot verify it: write the key as the canonical `KEY=value` line. Trailing whitespace is ignored. `DB_URL`, `REDIS_PASSWORD`, `REDIS_URL` and `REDIS_CLIENT` may be missing; any other key that is missing counts as a mismatch. `DB_CONNECTION` is checked first and on its own: when its line is not one the engine accepts, the run stops there. If the line is one of Laravel's own connections (`sqlite`, `mysql`, `mariadb`, `pgsql`, `sqlsrv`) in one of the three accepted spellings, berth recognises it on the host and the error names it; any other line (an inline comment included) is reported as one berth cannot verify. For the other keys the error lists every problem at once — each duplicated key, and each disagreeing key with the line berth expects. Apart from a recognised connection name, no error prints anything from the file. `--force` does not override this check: edit the file and run again.
 
 Each TLS site uses Let's Encrypt by default; set `ssl_mode: selfsigned` on a site
 to generate a self-signed certificate instead (no public DNS or `ssl_email`

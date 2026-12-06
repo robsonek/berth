@@ -28,6 +28,13 @@ linters:
       - path: test/integration/envoverwrite_test\.go
         linters: [gosec]
         text: "G204"
+      # TestEnvConnectionProbeBridgeVerdicts runs the production DB_CONNECTION
+      # probe, taken through the integration bridge, under the local /bin/sh
+      # against t.TempDir() fixtures — the bridged bytes are the point. The
+      # "tainted" argument is the production-built script, never user input.
+      - path: test/integration/dbprobe_test\.go
+        linters: [gosec]
+        text: "G204"
       # TestKeyringProbeWritesNothing deliberately executes the EXACT gpg
       # command string captured from KeyringHoldsExactly against a throwaway
       # GNUPGHOME — running the real binary is the point (it pins the

@@ -2,6 +2,17 @@
 
 Notable changes to berth. Older releases are documented on the [GitHub Releases](https://github.com/robsonek/berth/releases) page.
 
+## [Unreleased]
+
+### Changed
+
+- **A new MariaDB site's `shared/.env` uses Laravel's `mariadb` connection.** berth used to seed `DB_CONNECTION=mysql`, so on a MariaDB host Laravel ran its MySQL SQL grammar while the dedicated MariaDB connection (in Laravel since version 11) generates different SQL: native `uuid` columns instead of `char(36)`, `json_value(...)` for JSON paths instead of `json_unquote(json_extract(...))`, and its own JSON value casts. An application whose tests run on the `mariadb` connection therefore ran other SQL in production. berth now seeds `DB_CONNECTION=mariadb`. berth targets Laravel 13; an application on Laravel 10 or older has no `mariadb` connection and needs `DB_CONNECTION=mysql` in its `.env`, which berth accepts. An existing `.env` is never rewritten: a host seeded with `mysql` keeps it. To switch, edit that line and rebuild Laravel's configuration cache (`php artisan config:cache`, which a Laravel deploy usually runs), preferably before the first migration, since tables created under one connection keep their column types; a squashed schema dump is also per connection (`database/schema/mariadb-schema.sql` instead of `mysql-schema.sql`).
+
+### Fixed
+
+- **The `database` step no longer refuses `DB_CONNECTION=mariadb`.** Its engine check accepted only the exact line berth seeded, so a MariaDB site could not move to Laravel's `mariadb` connection. With MariaDB it now accepts `mariadb` and `mysql`, which reach the same server; with PostgreSQL it accepts `pgsql`. Another engine's connection, or a missing line, is still refused before the step changes anything on the host, and `--force` still does not override it. When the line is one of Laravel's own connections (`sqlite`, `mysql`, `mariadb`, `pgsql`, `sqlsrv`), berth recognises it on the host and the error names it; any other line is reported as one berth cannot verify, without its value, which used to be printed and could hold anything, a credential included. The line now follows the rules of the other keys the step checks: the value may be unquoted, double-quoted or single-quoted (`DB_CONNECTION="mysql"` used to be refused), and a `DB_CONNECTION` on more than one line, or assigned as `export DB_CONNECTION=…`, with leading whitespace or with spaces around `=`, is refused whatever the values. The README's table of checked `.env` keys lists `DB_CONNECTION`.
+- **A key with a quoted name, or a name alone, no longer slips past the `.env` check.** phpdotenv strips the quotes from a name like `"DB_USERNAME"=…` or `'REDIS_HOST'=…`, and a line holding only the name (`DB_CONNECTION`, quoted or not, without `=`) clears the key; since a later line wins in Laravel, either could override a correct canonical line unseen — a cleared `DB_CONNECTION` sends Laravel to its default, SQLite. The `database` step now counts both as non-canonical assignments of the key and refuses them, like `export KEY=…`; this covers `DB_CONNECTION` and every key in the README's table.
+
 ## [1.3.0] — 2026-12-06
 
 A config that sets `sites[].aliases` or `nginx.reject_unknown_hosts` should raise its `requires_berth` to `v1.3.0`, so an older berth names the version it needs instead of rejecting the key. A config that sets neither renders the same files as before.

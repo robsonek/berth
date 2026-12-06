@@ -33,6 +33,9 @@ func (Postgres) EnvConnection() (driver, host, port, socket string) {
 	return "pgsql", "127.0.0.1", "5432", ""
 }
 
+// EnvConnections accepts Laravel's pgsql connection only.
+func (Postgres) EnvConnections() []string { return []string{"pgsql"} }
+
 // runPSQL pipes a SQL script to psql as the postgres superuser. ON_ERROR_STOP
 // makes any failing statement abort with a non-zero exit. -X skips
 // ~postgres/.psqlrc: a startup file can carry \! shell escapes, so without it

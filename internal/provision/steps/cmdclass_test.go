@@ -144,7 +144,6 @@ func TestClassifyCommandPolicy(t *testing.T) {
 		{"hostnamectl", cmdRejected},
 		{"openssl x509 -checkend 2592000 -noout -in '/etc/ssl/berth/app.example.com/fullchain.pem'", cmdReadOnly}, // selfsigned validity (tls.go)
 		{"grep -m1 '^VERSION_CODENAME=' /etc/os-release", cmdReadOnly},                                            // preflight's codename probe
-		{"grep -m1 '^DB_CONNECTION=' '/var/www/app.example.com/shared/.env'", cmdReadOnly},                        // envDBConnection (database.go)
 		{"grep -r /etc", cmdRejected},        // grep is pinned to the -m1 '^KEY=' probes
 		{"command -v composer", cmdReadOnly}, // composer.Check
 		{"command -v -v", cmdRejected},
@@ -678,7 +677,9 @@ var auditedScripts = map[string]string{
 	// DB pair plus the redis trio). Audited command by command: the C-locale
 	// pin (assignment + export, process-local); `grep -cE` counts the lines
 	// assigning KEY in any phpdotenv form (an ERE anchored at ^ with optional
-	// leading space and `export`; reads its file operand only, explicit exit
+	// leading space, `export` and a quoted name — the single quotes close and
+	// reopen the shell's single-quoted pattern via '\'', which only splices a
+	// literal quote into grep's argument; reads its file operand only, explicit exit
 	// mapping); `grep -c` counts the canonical KEY= lines of the same file;
 	// numeric `[ -lt ]`/`[ -gt ]` tests — fewer canonical lines than
 	// assignments exits 5 printing nothing — and, for a duplicated key,
@@ -699,6 +700,9 @@ var auditedScripts = map[string]string{
 	envLineInSetProbeCmd(fixtureSharedEnv, "DB_URL"):         "envLineInSetScript (database.go), DB_URL: locale pin + grep -cE/grep -c counts (exit 5 on a non-canonical form, count printf on duplicate) + grep -m1 capture + printf|sed trim + read loop of [ = ] comparisons, exit-code verdict — reads only",
 	envLineInSetProbeCmd(fixtureSharedEnv, "REDIS_URL"):      "envLineInSetScript (database.go), REDIS_URL: locale pin + grep -cE/grep -c counts (exit 5 on a non-canonical form, count printf on duplicate) + grep -m1 capture + printf|sed trim + read loop of [ = ] comparisons, exit-code verdict — reads only",
 	envLineInSetProbeCmd(fixtureSharedEnv, "REDIS_CLIENT"):   "envLineInSetScript (database.go), REDIS_CLIENT: locale pin + grep -cE/grep -c counts (exit 5 on a non-canonical form, count printf on duplicate) + grep -m1 capture + printf|sed trim + read loop of [ = ] comparisons, exit-code verdict — reads only",
+	// assertEnvEngineMatch probes DB_CONNECTION with the same script (the
+	// engine's accept set instead of berthOwnedEnv's), so the same audit holds.
+	envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"): "envLineInSetScript (database.go), DB_CONNECTION (assertEnvEngineMatch): locale pin + grep -cE/grep -c counts (exit 5 on a non-canonical form, count printf on duplicate) + grep -m1 capture + printf|sed trim + read loop of [ = ] comparisons, exit-code verdict — reads only",
 
 	// Wave 4 (site, tls, backups, offsite), same discipline: pasted literals
 	// for production consts and const-composed commands, test-local mirror
@@ -995,7 +999,7 @@ func envValueMatchProbeCmd(path, key string) string {
 // envLineInSetProbeCmd mirrors envLineInSetScript's composition
 // (database.go) — a copy on purpose (see auditedScripts and auditedStdin).
 func envLineInSetProbeCmd(path, key string) string {
-	return "LC_ALL=C; export LC_ALL; t=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?" + key + "[[:space:]]*=' " + shQuote(path) + "); s=$?; " +
+	return "LC_ALL=C; export LC_ALL; t=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?(" + key + `|"` + key + `"|'\''` + key + `'\'')[[:space:]]*(=|$)' ` + shQuote(path) + "); s=$?; " +
 		"if [ $s -eq 1 ]; then exit 3; elif [ $s -ne 0 ]; then exit 2; fi; " +
 		"n=$(grep -c '^" + key + "=' " + shQuote(path) + "); s=$?; " +
 		"if [ $s -gt 1 ]; then exit 2; fi; " +
@@ -1088,6 +1092,19 @@ var auditedStdin = map[stdinKey]string{
 	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_URL"), stdin: envUnsetStdin("DB_URL")}:                                   "envLineInSetScript (database.go), DB_URL unset/empty accept set: stdin lines are read into a variable and string-compared — data, not a program",
 	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "REDIS_URL"), stdin: envUnsetStdin("REDIS_URL")}:                             "envLineInSetScript (database.go), REDIS_URL unset/empty accept set: stdin lines are read into a variable and string-compared — data, not a program",
 	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "REDIS_CLIENT"), stdin: envValueFormsStdin("REDIS_CLIENT", "phpredis")}:      "envLineInSetScript (database.go), REDIS_CLIENT accept set: stdin lines are read into a variable and string-compared — data, not a program",
+	// assertEnvEngineMatch's DB_CONNECTION accept set (envConnectionAccept):
+	// every connection the engine accepts in the three quotings — MariaDB's
+	// mariadb then mysql, the postgres variant's pgsql. Same data-only use.
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "mariadb") + envValueFormsStdin("DB_CONNECTION", "mysql")}: "envLineInSetScript (database.go), DB_CONNECTION accept set (mariadb engine): stdin lines are read into a variable and string-compared — data, not a program",
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "pgsql")}:                                                  "envLineInSetScript (database.go), DB_CONNECTION accept set (postgres engine): stdin lines are read into a variable and string-compared — data, not a program",
+	// On a mismatch assertEnvEngineMatch names the connection the line selects
+	// by re-running the probe once per Laravel connection (laravelConnections)
+	// the engine does not accept, one connection's three quotings per stdin —
+	// pgsql's set is the row above. Same data-only use.
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "sqlite")}:  "envLineInSetScript (database.go), DB_CONNECTION identification (sqlite): stdin lines are read into a variable and string-compared — data, not a program",
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "mysql")}:   "envLineInSetScript (database.go), DB_CONNECTION identification (mysql): stdin lines are read into a variable and string-compared — data, not a program",
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "mariadb")}: "envLineInSetScript (database.go), DB_CONNECTION identification (mariadb): stdin lines are read into a variable and string-compared — data, not a program",
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "sqlsrv")}:  "envLineInSetScript (database.go), DB_CONNECTION identification (sqlsrv): stdin lines are read into a variable and string-compared — data, not a program",
 }
 
 // simpleShape is an exact predicate for one metacharacter-free command shape.

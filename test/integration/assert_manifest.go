@@ -196,7 +196,7 @@ func assertRestoreDrill(t *testing.T, eng *provision.Engine, red *secret.Redacto
 	// above, so the live .env must first be proven to agree with them — see
 	// assertEnvIdentityFidelity.
 	assertEnvIdentityFidelity(ctx, t, client, "restore drill", envPath,
-		trustedDBConn{driver: driver, host: host, port: port, socket: socket}, dbUser, dbName)
+		trustedDBConn{driver: driver, conns: dbEng.EnvConnections(), host: host, port: port, socket: socket}, dbUser, dbName)
 
 	// Precondition: the local cache holds the site's CURRENT secrets — the
 	// suite's provision converged them. Without that, the drill would not be
@@ -419,7 +419,7 @@ func lockedPass(ctx context.Context, t *testing.T, client *bssh.Client, eng *pro
 // (defence in depth).
 func dbProbeStdinCmd(driver, host, port, socket, dbUser, dbName, sql string) string {
 	switch driver {
-	case "mysql":
+	case "mariadb", "mysql":
 		conn := "-h" + sqQuote(host)
 		if socket != "" {
 			conn = "--socket=" + sqQuote(socket)
