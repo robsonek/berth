@@ -21,6 +21,14 @@ Notable changes to berth. Older releases are documented on the
   host sees no change. The README's security section now describes the
   post-quantum posture of berth's SSH and TLS channels.
 
+### Changed
+
+- **Dependencies refreshed to their newest minor and patch releases.**
+  `golang.org/x/crypto` 0.60.0 (berth's SSH client), `pkg/sftp` 1.13.13,
+  Bubble Tea 2.2.0, and the indirect `x/ansi` 0.12.0, `ultraviolet` and
+  `afero` 1.16.1. The SSH client still negotiates the hybrid post-quantum
+  `mlkem768x25519-sha256` first. No behaviour change is intended.
+
 ## [1.2.4] — 2026-11-22
 
 ### Added
