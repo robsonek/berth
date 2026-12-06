@@ -1684,8 +1684,7 @@ func TestTLSCheckAliasNameSetChangeIsDrift(t *testing.T) {
 		certbotLineage("shop.example.net", []string{"shop.example.net"}, later),
 	)})
 	// The lineage is berth's own (foreignAliasLineage reads its conf).
-	f.On("cat "+shQuote("/etc/letsencrypt/renewal/shop.example.net.conf"), bssh.Result{
-		Stdout: certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", "shop.example.net")})
+	stubRenewalConf(f, "shop.example.net", certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", "shop.example.net"))
 	cr, err := TLS().Check(context.Background(), provision.RunCtx{}, s, f)
 	if err != nil {
 		t.Fatal(err)
@@ -1729,6 +1728,7 @@ func TestTLSApplyIssuesAliasGroupWithAllNames(t *testing.T) {
 	f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
 		certbotLineage("app.example.com", []string{"app.example.com"}, time.Now().Add(60*24*time.Hour)),
 	)})
+	stubNoRenewalConf(f, "shop.example.net")
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
 	f.On(shopCertonly, bssh.Result{})
 	// The swap renders the primary cert-aware (its certificate exists).
@@ -1827,6 +1827,7 @@ func TestTLSApplyPrimaryDNSMismatchWithCertStillErrors(t *testing.T) {
 	f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
 		certbotLineage("app.example.com", []string{"app.example.com"}, time.Now().Add(5*24*time.Hour)),
 	)})
+	stubNoRenewalConf(f, "shop.example.net")
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
 	f.On(shopCertonly, bssh.Result{})
 	f.On("test -e "+shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem"), bssh.Result{})
@@ -1863,6 +1864,7 @@ func TestTLSApplyContinuesAfterUnitFailure(t *testing.T) {
 	f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
 		certbotLineage("app.example.com", []string{"app.example.com"}, time.Now().Add(60*24*time.Hour)),
 	)})
+	stubNoRenewalConf(f, "shop.example.net", "blog.example.net")
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
 	f.On(shopCertonly, bssh.Result{ExitCode: 1, Stderr: "Some challenges have failed."})
 	f.On(blogCertonly, bssh.Result{})
@@ -1897,6 +1899,7 @@ func TestTLSApplyNamesEveryFailedUnit(t *testing.T) {
 	f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
 		certbotLineage("app.example.com", []string{"app.example.com"}, time.Now().Add(5*24*time.Hour)),
 	)})
+	stubNoRenewalConf(f, "shop.example.net", "blog.example.net")
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
 	f.On(primaryCertonly, bssh.Result{ExitCode: 1, Stderr: "rate limited"})
 	f.On(shopCertonly, bssh.Result{})
@@ -2064,6 +2067,7 @@ func TestTLSApplyStopsAtCancellation(t *testing.T) {
 	f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
 		certbotLineage("app.example.com", []string{"app.example.com"}, time.Now().Add(60*24*time.Hour)),
 	)})
+	stubNoRenewalConf(f, "shop.example.net", "blog.example.net")
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
 	f.On(blogCertonly, bssh.Result{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2505,6 +2509,7 @@ func TestTLSApplyConvergesHookDespiteFailedAliasGroup(t *testing.T) {
 		f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
 			certbotLineage("app.example.com", []string{"app.example.com"}, time.Now().Add(60*24*time.Hour)),
 		)})
+		stubNoRenewalConf(f, "shop.example.net")
 		f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
 		f.On(shopCertonly, bssh.Result{ExitCode: 1, Stderr: "Some challenges have failed."})
 		stubHookTail(f)
@@ -2606,6 +2611,7 @@ func tlsAliasDNSRun(t *testing.T, table map[string][]string) (f *bssh.FakeRunner
 	f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
 		certbotLineage("app.example.com", []string{"app.example.com"}, time.Now().Add(60*24*time.Hour)),
 	)})
+	stubNoRenewalConf(f, "shop.example.net")
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
 	f.On(shopCertonly, bssh.Result{})
 	f.On("test -e "+shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem"), bssh.Result{})
@@ -2725,7 +2731,7 @@ func TestTLSApplyRefusesForeignLineageForAliasKey(t *testing.T) {
 			certbotLineage("app.example.com", []string{"app.example.com"}, later),
 			certbotLineage("shop.example.net", []string{"shop.example.net", "admin.example.org"}, later),
 		)})
-		f.On("cat "+shQuote("/etc/letsencrypt/renewal/shop.example.net.conf"), bssh.Result{Stdout: conf})
+		stubRenewalConf(f, "shop.example.net", conf)
 		f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
 		f.On(shopCertonly, bssh.Result{})
 		f.On("test -e "+shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem"), bssh.Result{})
@@ -2765,7 +2771,7 @@ func TestTLSCheckReportsForeignLineageForAliasKey(t *testing.T) {
 		certbotLineage("app.example.com", []string{"app.example.com"}, later),
 		certbotLineage("shop.example.net", []string{"shop.example.net"}, later),
 	)})
-	f.On("cat "+shQuote("/etc/letsencrypt/renewal/shop.example.net.conf"), bssh.Result{Stdout: foreignRenewalConf("shop.example.net")})
+	stubRenewalConf(f, "shop.example.net", foreignRenewalConf("shop.example.net"))
 	cr, err := TLS().Check(context.Background(), provision.RunCtx{}, s, f)
 	if err != nil {
 		t.Fatal(err)
@@ -2778,6 +2784,146 @@ func TestTLSCheckReportsForeignLineageForAliasKey(t *testing.T) {
 	}
 	if len(f.Writes()) != 0 {
 		t.Errorf("Check must not write; writes %v", f.Writes())
+	}
+}
+
+// renewalConfPath is the renewal conf certbot keeps for the lineage name.
+func renewalConfPath(name string) string { return "/etc/letsencrypt/renewal/" + name + ".conf" }
+
+// stubNoRenewalConf answers foreignAliasLineage's existence probe for each
+// named lineage: no renewal conf, so no lineage the issuance could rewrite.
+func stubNoRenewalConf(f *bssh.FakeRunner, names ...string) {
+	for _, n := range names {
+		f.On("test -e "+shQuote(renewalConfPath(n)), bssh.Result{ExitCode: 1})
+	}
+}
+
+// stubRenewalConf answers foreignAliasLineage's probes for a lineage whose
+// renewal conf exists with the given content.
+func stubRenewalConf(f *bssh.FakeRunner, name, conf string) {
+	f.On("test -e "+shQuote(renewalConfPath(name)), bssh.Result{})
+	f.On("cat "+shQuote(renewalConfPath(name)), bssh.Result{Stdout: conf})
+}
+
+// tlsSelfSignedSiteLEGroup is a self-signed site whose first group, names,
+// uses Let's Encrypt, followed by any more groups: a host where certbot need
+// not be installed for the site itself.
+func tlsSelfSignedSiteLEGroup(names []string, more ...config.SiteAlias) *config.Server {
+	s := tlsServer()
+	s.Sites[0].SSLMode = "selfsigned"
+	s.Sites[0].Aliases = append([]config.SiteAlias{{Names: names, SSLMode: "letsencrypt"}}, more...)
+	return s
+}
+
+// stubValidSelfSignedPrimary answers the primary's self-signed probes: its
+// certificate exists and is valid beyond the renew window.
+func stubValidSelfSignedPrimary(f *bssh.FakeRunner) {
+	path := "/etc/ssl/berth/app.example.com/fullchain.pem"
+	f.On("test -e "+shQuote(path), bssh.Result{})
+	f.On(fmt.Sprintf("openssl x509 -checkend %d -noout -in %s", int(certRenewWindow.Seconds()), shQuote(path)), bssh.Result{})
+}
+
+// certbotMissing is `certbot certificates` on a host without certbot.
+var certbotMissing = bssh.Result{ExitCode: 127, Stderr: "sh: 1: certbot: not found"}
+
+func TestTLSApplyRefusesForeignAliasLineageWithoutCertbot(t *testing.T) {
+	// certbot was removed while /etc/letsencrypt was kept: `certbot
+	// certificates` fails, so the group's lineage reads as missing — but its
+	// renewal conf is still there, and berth did not issue it. Installing
+	// certbot and issuing the group's names under that cert name would drop
+	// the names its owner put in it. The group fails on its own; the blog
+	// group after it is still converged.
+	s := tlsSelfSignedSiteLEGroup(shopNames(), config.SiteAlias{Names: []string{"blog.example.net"}})
+	withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+	f := bssh.NewFakeRunner()
+	f.On("certbot certificates", certbotMissing)
+	f.On("dpkg -s certbot", bssh.Result{ExitCode: 1, Stderr: "dpkg-query: package 'certbot' is not installed"})
+	stubValidSelfSignedPrimary(f)
+	stubRenewalConf(f, "shop.example.net", foreignRenewalConf("shop.example.net"))
+	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
+	f.On(shopCertonly, bssh.Result{})
+	// The blog group (self-signed, inherited) has no certificate yet.
+	blogCert := "/etc/ssl/berth/blog.example.net/fullchain.pem"
+	f.On("test -e "+shQuote(blogCert), bssh.Result{ExitCode: 1})
+	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y openssl", bssh.Result{})
+	f.On("install -d -m 0755 "+shQuote("/etc/ssl/berth/blog.example.net"), bssh.Result{})
+	blogGen := "openssl req -x509 -newkey rsa:2048 -nodes -days 825 -keyout '/etc/ssl/berth/blog.example.net/privkey.pem' -out '/etc/ssl/berth/blog.example.net/fullchain.pem' -subj '/CN=blog.example.net' -addext 'subjectAltName=DNS:blog.example.net'"
+	f.On(blogGen, bssh.Result{})
+	f.On("chmod 600 "+shQuote("/etc/ssl/berth/blog.example.net/privkey.pem"), bssh.Result{})
+	f.On("test -e "+shQuote("/etc/letsencrypt/live/shop.example.net/fullchain.pem"), bssh.Result{})
+	stubSwap(f)
+	err := TLS().Apply(context.Background(), provision.RunCtx{}, s, f)
+	if err == nil || !strings.Contains(err.Error(), "shop.example.net") || !strings.Contains(err.Error(), "not berth's") {
+		t.Fatalf("Apply() = %v, want the group refused for a foreign lineage", err)
+	}
+	for _, c := range f.Calls() {
+		if strings.HasPrefix(c.Cmd, "certbot certonly") || strings.Contains(c.Cmd, "apt-get install -y certbot") {
+			t.Errorf("a foreign lineage must never be re-issued, nor certbot installed for it; ran %q", c.Cmd)
+		}
+	}
+	if countCalls(f, blogGen) != 1 {
+		t.Errorf("the blog group must still be generated after the refusal; calls %v", f.Calls())
+	}
+}
+
+func TestTLSCheckReportsForeignAliasLineageWithoutCertbot(t *testing.T) {
+	// The same host through Check, for a group keyed blog.example.net: the
+	// guard looks up the conf named by the group's own key.
+	s := tlsSelfSignedSiteLEGroup([]string{"blog.example.net"})
+	withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+	f := bssh.NewFakeRunner()
+	// Orphan discovery lists the kept conf; it names a live group, so it is
+	// no orphan.
+	stubSweepHost(f, []hostLineage{{"blog.example.net", foreignRenewalConf("blog.example.net")}}, nil, []string{"app.example.com"})
+	f.On("certbot certificates", certbotMissing)
+	stubValidSelfSignedPrimary(f)
+	stubRenewalConf(f, "blog.example.net", foreignRenewalConf("blog.example.net"))
+	cr, err := TLS().Check(context.Background(), provision.RunCtx{}, s, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.Satisfied || !strings.Contains(cr.Reason, "not berth's") || !strings.Contains(cr.Reason, "blog.example.net") {
+		t.Fatalf("Check = %+v, want unsatisfied naming the foreign lineage", cr)
+	}
+	if len(cr.Changes) != 1 || !strings.HasPrefix(cr.Changes[0], "fix: ") || !strings.Contains(cr.Changes[0], "not berth's") {
+		t.Errorf("Changes = %q, want one fix: line naming the conflict (no issuance planned)", cr.Changes)
+	}
+	if len(f.Writes()) != 0 {
+		t.Errorf("Check must not write; writes %v", f.Writes())
+	}
+}
+
+func TestTLSApplyIssuesAliasGroupWithoutCertbot(t *testing.T) {
+	// certbot is absent. Without a renewal conf for the group's key (a fresh
+	// host) or with berth's own conf, the group is issued as before.
+	owned := certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...)
+	for name, conf := range map[string]*string{"no lineage": nil, "berth's own lineage": &owned} {
+		t.Run(name, func(t *testing.T) {
+			s := tlsSelfSignedSiteLEGroup(shopNames())
+			withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+			f := bssh.NewFakeRunner()
+			f.On("certbot certificates", certbotMissing)
+			stubValidSelfSignedPrimary(f)
+			if conf == nil {
+				stubNoRenewalConf(f, "shop.example.net")
+				stubNoTLSOrphans(f)
+			} else {
+				stubRenewalConf(f, "shop.example.net", *conf)
+				stubSweepHost(f, []hostLineage{{"shop.example.net", *conf}}, []string{"shop.example.net"}, []string{"app.example.com"})
+			}
+			f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
+			f.On(shopCertonly, bssh.Result{})
+			stubSwap(f)
+			f.On("systemctl enable --now certbot.timer", bssh.Result{})
+			f.On("dpkg -s certbot", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+			f.On("cat "+shQuote(certbotDeployHookPath), bssh.Result{ExitCode: 1})
+			if err := TLS().Apply(context.Background(), provision.RunCtx{}, s, f); err != nil {
+				t.Fatalf("Apply() = %v", err)
+			}
+			if countCalls(f, "DEBIAN_FRONTEND=noninteractive apt-get install -y certbot") != 1 || countCalls(f, shopCertonly) != 1 {
+				t.Errorf("want certbot installed and the group issued once; calls %v", f.Calls())
+			}
+		})
 	}
 }
 
@@ -2798,6 +2944,7 @@ func stubReorderHost(f *bssh.FakeRunner) {
 		certbotLineage("app.example.com", []string{"app.example.com"}, later),
 		certbotLineage("shop.example.net", shopNames(), later),
 	)})
+	stubNoRenewalConf(f, "www.shop.example.net")
 	f.On("dpkg -s certbot", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
 	f.On("cat "+shQuote(certbotDeployHookPath), bssh.Result{ExitCode: 1})
 	f.On("systemctl enable --now certbot.timer", bssh.Result{})
@@ -2941,8 +3088,7 @@ func TestTLSAliasStagingProductionMatrix(t *testing.T) {
 			f := bssh.NewFakeRunner()
 			f.On("certbot certificates", bssh.Result{Stdout: certbotFound(primary,
 				certbotStagingLineage("shop.example.net", shopNames(), later))})
-			f.On("cat "+shQuote("/etc/letsencrypt/renewal/shop.example.net.conf"), bssh.Result{
-				Stdout: certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...)})
+			stubRenewalConf(f, "shop.example.net", certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...))
 			stubLEHookTail(f)
 			return f
 		}

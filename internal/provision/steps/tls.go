@@ -477,7 +477,7 @@ func (tls) Check(ctx context.Context, rc provision.RunCtx, s *config.Server, r b
 			if !issue {
 				continue
 			}
-			if u.Alias && u.Mode == "letsencrypt" && found {
+			if u.Alias && u.Mode == "letsencrypt" {
 				// Apply refuses to re-issue a lineage berth did not issue.
 				refusal, err := foreignAliasLineage(ctx, r, u)
 				if err != nil {
@@ -706,7 +706,7 @@ func unitIssue(rc provision.RunCtx, u config.CertUnit, found, valid, expired, te
 // Check keeps reporting the group; dnsSkipped reports that skip, so the
 // sweep can keep the group's predecessor lineage. An alias group whose
 // lineage exists but is not berth's (foreignAliasLineage) fails instead of
-// being re-issued.
+// being re-issued — whether or not certbot can list it.
 func (st tls) applyUnit(ctx context.Context, rc provision.RunCtx, s *config.Server, site config.Site, u config.CertUnit, r bssh.Runner) (dnsSkipped bool, err error) {
 	found, valid, expired, testCert, err := unitCertStatus(ctx, r, u)
 	if err != nil {
@@ -729,14 +729,12 @@ func (st tls) applyUnit(ctx context.Context, rc provision.RunCtx, s *config.Serv
 			rc.MarkUnconverged(fmt.Sprintf("tls skipped issuance for alias group %s: %s", u.Key, gate.skip))
 			return true, nil
 		}
-		if found {
-			refusal, err := foreignAliasLineage(ctx, r, u)
-			if err != nil {
-				return false, err
-			}
-			if refusal != "" {
-				return false, errors.New(refusal)
-			}
+		refusal, err := foreignAliasLineage(ctx, r, u)
+		if err != nil {
+			return false, err
+		}
+		if refusal != "" {
+			return false, errors.New(refusal)
 		}
 		for _, note := range gate.notes {
 			rc.Warnf("alias group %s: %s", u.Key, note)
@@ -761,14 +759,22 @@ func (st tls) applyUnit(ctx context.Context, rc provision.RunCtx, s *config.Serv
 }
 
 // foreignAliasLineage returns the refusal for an alias group whose Let's
-// Encrypt lineage — the one named by its key, which exists — berth did not
-// issue: its renewal conf is not berth-owned (parseLineageConf). Re-issuing
-// it with the group's names would drop whatever names its owner put in it,
-// so berth never does; the operator renames or removes that lineage, or
-// makes another name the group's first. "" when the lineage is berth's. The
-// read is the same `cat` of the conf orphan discovery runs.
+// Encrypt lineage — the one named by its key — berth did not issue: its
+// renewal conf is not berth-owned (parseLineageConf). Re-issuing it with the
+// group's names would drop whatever names its owner put in it, so berth
+// never does; the operator renames or removes that lineage, or makes another
+// name the group's first. "" when the lineage is berth's or there is none.
+// The lineage is looked up by its renewal conf, never by `certbot
+// certificates`: with certbot removed and /etc/letsencrypt kept, that lists
+// nothing while the conf — which the issuance would rewrite — is still
+// there. The read is the same `cat` of the conf orphan discovery runs; a
+// present conf that cannot be read is an error.
 func foreignAliasLineage(ctx context.Context, r bssh.Runner, u config.CertUnit) (string, error) {
 	conf := letsencryptRenewalDir + "/" + u.Key + ".conf"
+	exists, err := fileExists(ctx, r, conf)
+	if err != nil || !exists {
+		return "", err
+	}
 	res, err := r.Run(ctx, "cat "+shQuote(conf), nil)
 	if err != nil {
 		return "", err
