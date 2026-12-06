@@ -24,7 +24,12 @@ exercised separately), the test connects to the target and checks:
 For every site with `aliases`, the test stages the site's tenant-unique PHP
 probe and requests it under each alias name, through the host address with
 that name as `Host` (and as SNI over TLS). The exact marker must come back,
-which proves the name reaches the site's own vhost and FPM pool.
+which proves the site's FPM pool answered. It proves the name reaches the
+site's own server blocks only over HTTPS (the certificate must be valid for
+that name) or with `nginx.reject_unknown_hosts` on. Over plain HTTP without
+the catch-all, nginx answers an unknown name with the first vhost it loaded,
+so a name missing from the site's blocks still gets the marker when that
+vhost is the site's own.
 
 Each group is probed on the scheme its own certificate state serves: HTTPS
 once the group's certificate exists on the host, otherwise HTTP (the group's

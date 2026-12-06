@@ -3,6 +3,55 @@
 Notable changes to berth. Older releases are documented on the
 [GitHub Releases](https://github.com/robsonek/berth/releases) page.
 
+## [Unreleased]
+
+A config that sets `sites[].aliases` or `nginx.reject_unknown_hosts` should
+raise its `requires_berth` to `v1.3.0`, so an older berth names the version it
+needs instead of rejecting the key. A config that sets neither renders the same
+files as before.
+
+### Added
+
+- **One site, several domains (`sites[].aliases`).** A site can now answer on
+  more names than its `domain`, listed in groups: every name reaches the same
+  deploy path, OS user, PHP-FPM pool and database, and the application tells
+  them apart by the `Host` header. Each group gets its own nginx server blocks,
+  ACME webroot and certificate — Let's Encrypt or self-signed (`ssl_mode` per
+  group, the site's by default) — never shared with the site's domain or
+  another group, so one group's DNS lapse or failed renewal leaves the others
+  alone. The group's first name is its identity (lineage, webroot and
+  self-signed directory are named after it): changing the later names
+  re-issues the certificate with exactly the new list, reordering issues a new
+  one, and removing a group sweeps its blocks, lineage, webroot and
+  self-signed directory. A Let's Encrypt group that needs a certificate while
+  one of its names does not resolve to the host is skipped with a warning,
+  even when an older certificate exists. Alias names are lowercase hostnames
+  of at most 46 characters (longer names overflow nginx's default
+  `server_names_hash_bucket_size`), at most 100 per group, and every hostname
+  appears once in the config. `berth status` reports each group's
+  certificate (an `aliases` list per site in `--json`, a line per group in the
+  drill-down, counted in the CERTS column). A group can run self-signed until
+  its DNS moves to the host, then switch to Let's Encrypt — the README's "One
+  site, several domains" walks through the cutover.
+- **`nginx.reject_unknown_hosts` refuses names no site serves.** With it on,
+  berth writes a catch-all default server
+  (`/etc/nginx/conf.d/berth-default-server.conf`): a request for an unknown
+  name or the bare IP address gets its connection closed on port 80
+  (`return 444`) and its TLS handshake refused on port 443 before any
+  certificate is presented (`ssl_reject_handshake`), QUIC included with an
+  HTTP/3 site. Without it nginx answers such requests with the first site it
+  loaded and shows that site's certificate. With the knob on, the
+  application's `/up` health route, too, answers only through a configured
+  name. Default off; turning it off again removes the file berth wrote.
+
+### Changed
+
+- **One failing certificate no longer stops the others.** The `tls` step now
+  works through every site and alias group even after one fails, then reports
+  every failure together. Sweeping removed certificates and updating the
+  renewal hook still wait for a run without failures, as before. A single site
+  without aliases fails exactly as it did, with the same message.
+
 ## [1.2.5] — 2026-12-06
 
 ### Security

@@ -57,7 +57,7 @@ berth status servers/prod.yml     # one host
 berth status --drift              # add the full read-only Check sweep (slow)
 berth status --offsite            # also query the offsite restic repository
 berth status --timeout 5m         # per-host budget (default 1m, 10m with --drift)
-berth status --json | jq '.hosts[] | select(any(.sites[]?; .cert.days_left < 30))'
+berth status --json | jq '.hosts[] | select(any(.sites[]? | .cert, .aliases[]?.cert; .days_left < 30))'
 ```
 
 `--drift` additionally runs the same validators a provisioning run does. A few
@@ -116,8 +116,8 @@ A server is one YAML file in `servers/<name>.yml`. `berth init` can generate
 repos/packages, and backups, plus per-site queue/daemons and
 scheduler/Cloudflare/backups overrides) sit behind
 optional prompts, so the common path stays short — or you can write the file by
-hand (the `firewall:` block is the one section `berth init` does not ask for;
-write it by hand). Ready-to-copy
+hand (`berth init` does not ask for the `firewall:` block, `sites[].aliases` or
+`nginx.reject_unknown_hosts`; write those by hand). Ready-to-copy
 starting points live in [`examples/`](examples/) — e.g.
 `cp examples/minimal.yml servers/myserver.yml`. Every field, with its default
 and accepted values:
@@ -152,6 +152,8 @@ nginx:
   source: debian               # debian | nginx  (nginx.org mainline; needed for HTTP/3)
   gzip: true                   # compress HTML/JSON/CSS/JS responses, dynamic PHP output included;
                                # false = leave gzip to the stock nginx.conf
+  reject_unknown_hosts: false  # true = refuse requests for names no site serves, bare IP
+                               # included (see "Refusing unknown names"); needs berth >= v1.3.0
 
 database:
   engine: mariadb              # mariadb | postgres   (server-wide)
@@ -271,6 +273,11 @@ sites:                         # one or more
       max_memory: 256                  # MB
     daemons:                           # arbitrary long-running Supervisor programs
       - { name: reverb, command: php artisan reverb:start, processes: 1 }
+    aliases:                           # optional — more names served by this site, one
+                                       # certificate per group (see "One site, several
+                                       # domains"); needs berth >= v1.3.0
+      - names: [shop.example.net, www.shop.example.net]   # the first name is the group's identity
+        ssl_mode: selfsigned           # optional — letsencrypt | selfsigned; omit = the site's ssl_mode
 ```
 
 Generated passwords are cached in `~/.berth/` (the secrets file is mode 0600)
@@ -399,8 +406,8 @@ Covered — an incompatible change to any of these needs a new major:
   Supervisor programs, Valkey units and sockets, the deploy key
   `/home/<user>/.ssh/id_ed25519` whose public half `berth site key` prints, the
   certificate directories `/etc/letsencrypt/live/<domain>` and
-  `/etc/ssl/berth/<domain>`), and the `berth:<name>` comment on its firewall
-  rules.
+  `/etc/ssl/berth/<domain>`, and the same two under an alias group's first
+  name), and the `berth:<name>` comment on its firewall rules.
 - **The local secret cache** (`~/.berth/<id>.secrets.json`): a versioned file
   (`"version": 1`) that every 1.x release reads and writes, and the names of
   the secrets in it. A binary refuses a cache from a newer format.
@@ -1617,8 +1624,10 @@ removed site's Let's Encrypt lineage (`certbot delete`, so the failing
 renewal stops cleanly), its ACME webroot and any self-signed material
 under `/etc/ssl/berth/`. Only lineages berth issued are touched — a
 renewal config whose parameters do not point at berth's ACME webroot
-namespace is left alone, as is any lineage still serving a configured
-domain. Edges worth knowing: a site merely switched to `ssl: false`
+namespace is left alone, as is any lineage still serving a site's
+domain or named after an alias group (see
+[One site, several domains](#one-site-several-domains)). Edges worth
+knowing: a site merely switched to `ssl: false`
 (still in the config) is NOT swept — its certificate keeps renewing
 silently and survives a later flip back; re-adding a REMOVED domain
 re-issues from scratch, so mind the Let's Encrypt rate limit
@@ -1646,6 +1655,154 @@ kept either way; a kept directory that a later site under a different user
 would inherit makes that site's provision refuse until it is moved or
 removed); and after changing `php.version`, the previous version's FPM unit
 and pool files are no longer managed — clean them up manually.
+
+## One site, several domains
+
+A site can answer on more names than its `domain`. List them under `aliases`,
+in groups: every name reaches the same deploy path, OS user, PHP-FPM pool and
+database, and the application tells them apart by the `Host` header — one
+Laravel install serving an admin panel and several shops on their own domains,
+for example. Nothing is created per group except its certificate, its ACME
+webroot and its nginx server blocks.
+
+```yaml
+requires_berth: v1.3.0
+nginx:
+  reject_unknown_hosts: true          # optional, see "Refusing unknown names" below
+sites:
+  - domain: panel.example.com         # keeps its own certificate, as before
+    deploy_path: /var/www/store
+    database: { name: store, user: store }
+    ssl: true
+    ssl_email: admin@example.com
+    aliases:
+      - names: [shop.example.net, www.shop.example.net]   # one certificate for both
+      - names: [shop.example.org, www.shop.example.org]
+        ssl_mode: selfsigned          # optional; omit = the site's ssl_mode
+```
+
+A config that uses `aliases` or `nginx.reject_unknown_hosts` needs
+`requires_berth: v1.3.0` or later; an older berth then names the release it
+needs instead of rejecting the keys.
+
+- **One certificate per group, never shared.** The site's `domain` keeps its
+  own certificate, and each group gets one that covers exactly its names, with
+  its own server blocks. Issuing, renewing, failing, adding or removing one
+  group never touches another. The names in a certificate are public (anyone
+  who connects can read them, and Let's Encrypt certificates are logged
+  publicly), so separate certificates also mean no certificate links two
+  unrelated domains. Group the names that belong together — a shop's apex and
+  its `www` — and give unrelated domains groups of their own: when one name's
+  DNS moves away, only its own group's renewal fails.
+- **The first name is the group's identity.** It names the Let's Encrypt
+  lineage (`/etc/letsencrypt/live/<first name>`), the ACME webroot
+  (`/var/www/berth-acme/<first name>`) and the self-signed directory
+  (`/etc/ssl/berth/<first name>`). Adding or removing a later name re-issues
+  the group's certificate with exactly the new list. Reordering the names, or
+  dropping the first one, makes another name the identity: the next run issues
+  a new certificate and sweeps the old one — mind Let's Encrypt's rate
+  limits. A lineage berth issued that is named neither after a site's domain
+  nor after a group's first name serves nothing berth renders, so it is swept;
+  that includes a former site whose domain became a later name in a group.
+- **Inherited from the site:** the deploy path, user, pool and database,
+  `http3`, `cloudflare_only`, the upload limit, the scheduler and the workers.
+  A group's server blocks send HSTS when the group's certificate is a Let's
+  Encrypt one, as a site's do.
+- **Validation:** `names` lists 1–100 hostnames (Let's Encrypt puts at most
+  100 names in one certificate) — lowercase, no IP addresses, no wildcards.
+  Every hostname appears once in the whole config: site domains and alias
+  names share one namespace. A group's `ssl_mode` is `letsencrypt` or
+  `selfsigned`; a Let's Encrypt group uses the site's `ssl_email`, which is
+  then required even on a self-signed site, and `cloudflare_only` refuses a
+  Let's Encrypt group exactly as it refuses a Let's Encrypt site. On an
+  `ssl: false` site the groups are plain HTTP, like the site, and `ssl_mode`
+  is refused.
+- **An alias name has at most 46 characters.** nginx keeps server names in a
+  hash whose bucket size defaults to the CPU's cache line, 64 bytes on x86_64;
+  one name takes its length plus 2, rounded up to 8, plus 16 bytes of
+  overhead, so 46 characters fill a bucket exactly and with 47 `nginx -t`
+  fails with `could not build server_names_hash`. berth does not manage
+  `server_names_hash_bucket_size` (changing it would touch every host), so it
+  refuses longer names when it loads the config.
+- **DNS.** Whenever a run needs a Let's Encrypt certificate for a group (none
+  yet, inside the renewal window, names changed, a staging one to replace),
+  every name must resolve to the host from the machine running berth. If one
+  does not, the `tls` step skips that group with a warning and goes on —
+  **even when the group already has a certificate**, which keeps serving until
+  it expires. The run does not write the version manifest, and
+  `berth status --drift` keeps reporting the group until a run can issue.
+  Alias names usually live in zones you do not control, and a moved zone or a
+  name added before its record must not fail every run. The site's own
+  domain keeps the stricter rule: skipped with a warning only while it has no
+  certificate yet, an error after that.
+- **`--ssl-staging`** works per group as it does per site, and a staging run
+  never replaces a production certificate — including a group's production
+  certificate whose names changed: the next run without the flag re-issues it.
+- **One failure does not stop the others.** The `tls` step works through every
+  site and group even after one fails, then reports all failures together.
+  Sweeping removed certificates and updating the renewal hook wait for a run
+  without failures.
+- **Status.** `berth status --json` adds an `aliases` list to each site that
+  has groups — each entry's `names` and `cert`, the latter with the same fields
+  as the site's `cert`; an `ssl: false` site's groups carry an empty
+  `cert.mode`. The drill-down shows a line per group under its site, and the
+  CERTS column counts group certificates like site ones.
+- **Removing a group:** delete it and re-run `berth provision`. Its server
+  blocks go, and its Let's Encrypt lineage (`certbot delete`), ACME webroot
+  and self-signed directory are swept like a removed site's — only what berth
+  issued is touched.
+
+### Moving a domain onto the host
+
+A group can be tested over HTTPS before its DNS changes, then switched to
+Let's Encrypt at the cutover:
+
+1. Add the group with `ssl_mode: selfsigned` and run `berth provision`. Test it
+   from your machine without touching DNS — `curl -k` accepts the self-signed
+   certificate and `--resolve` sends the request to the host (or put the names
+   in your `/etc/hosts`):
+
+   ```bash
+   curl -k --resolve shop.example.net:443:203.0.113.10 https://shop.example.net/
+   ```
+
+2. Lower the records' TTL (to 300 s, say), then wait at least the old TTL so
+   resolvers pick up the short one.
+3. Point the names at the host, at a quiet hour.
+4. Once they resolve to the host from your machine, set the group's
+   `ssl_mode: letsencrypt` (or drop the line on a Let's Encrypt site) and run
+   `berth provision`. The `tls` step issues the certificate and serves the
+   group's names over HTTPS with it.
+
+Between the DNS switch and that run, visitors see the self-signed
+certificate's browser warning — hence the short TTL and the quiet hour. Do not
+run step 4 before the names resolve: the run that switches a group to
+`letsencrypt` serves it over plain HTTP until its certificate exists, and a
+group skipped for DNS stays that way until a later run issues one.
+
+### Refusing unknown names (`nginx.reject_unknown_hosts`)
+
+Without it, nginx answers a request for a name no site serves — or for the
+bare IP address — with whichever site it loaded first, and over HTTPS presents
+that site's certificate, so a scan of the address learns its name.
+`nginx.reject_unknown_hosts: true` adds a catch-all default server,
+`/etc/nginx/conf.d/berth-default-server.conf`:
+
+- On port 80, a request for an unknown name, or with no `Host`, has its
+  connection closed without a response (`return 444`).
+- On port 443, a TLS handshake with an unknown or missing SNI is refused
+  before any certificate is sent (`ssl_reject_handshake on`). With an HTTP/3
+  site the catch-all also takes the QUIC listeners.
+- Laravel's `/up` health route — like everything else on the host — answers
+  only through a configured name. Point uptime checks at a domain, not at the
+  bare address.
+- A server block of your own that also claims `default_server` on these ports
+  makes `nginx -t` fail; the `site` step reports it.
+
+The knob is server-wide and works without aliases too. With it off (the
+default) nginx behaves as before, and a catch-all berth wrote earlier is
+removed. A file at that path that berth did not write is never removed; while
+the knob is on it stops the run, unless `--force` lets berth overwrite it.
 
 ## Beyond v1
 
