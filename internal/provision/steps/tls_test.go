@@ -3,6 +3,7 @@ package steps
 import (
 	"context"
 	"fmt"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -1682,6 +1683,9 @@ func TestTLSCheckAliasNameSetChangeIsDrift(t *testing.T) {
 		certbotLineage("app.example.com", []string{"app.example.com"}, later),
 		certbotLineage("shop.example.net", []string{"shop.example.net"}, later),
 	)})
+	// The lineage is berth's own (foreignAliasLineage reads its conf).
+	f.On("cat "+shQuote("/etc/letsencrypt/renewal/shop.example.net.conf"), bssh.Result{
+		Stdout: certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", "shop.example.net")})
 	cr, err := TLS().Check(context.Background(), provision.RunCtx{}, s, f)
 	if err != nil {
 		t.Fatal(err)
@@ -1827,7 +1831,7 @@ func TestTLSApplyPrimaryDNSMismatchWithCertStillErrors(t *testing.T) {
 	f.On(shopCertonly, bssh.Result{})
 	f.On("test -e "+shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem"), bssh.Result{})
 	stubSwap(f)
-	f.On("systemctl enable --now certbot.timer", bssh.Result{})
+	stubHookTail(f)
 	err := TLS().Apply(context.Background(), provision.RunCtx{}, s, f)
 	want := "cannot issue or renew the certificate for app.example.com: it does not resolve to 203.0.113.10; point DNS at the host (or, for a staging cert, re-run with --ssl-staging to keep it)"
 	if err == nil || err.Error() != want {
@@ -1836,11 +1840,13 @@ func TestTLSApplyPrimaryDNSMismatchWithCertStillErrors(t *testing.T) {
 	if countCalls(f, shopCertonly) != 1 {
 		t.Error("the alias group must still be issued after the primary failed")
 	}
-	assertNoTLSTail(t, f)
+	assertHookWithoutSweep(t, f)
 }
 
 // assertNoTLSTail fails if Apply reached the orphan sweep or the deploy-hook
-// convergence: a failed unit must stop the step before both.
+// convergence: in a config without alias groups (or a cancelled run) a
+// failed unit must stop the step before both. With alias groups the hook
+// still converges (assertHookWithoutSweep).
 func assertNoTLSTail(t *testing.T, f *bssh.FakeRunner) {
 	t.Helper()
 	for _, c := range f.Calls() {
@@ -1863,7 +1869,7 @@ func TestTLSApplyContinuesAfterUnitFailure(t *testing.T) {
 	f.On("test -e "+shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem"), bssh.Result{})
 	f.On("test -e "+shQuote("/etc/letsencrypt/live/shop.example.net/fullchain.pem"), bssh.Result{ExitCode: 1})
 	stubSwap(f)
-	f.On("systemctl enable --now certbot.timer", bssh.Result{})
+	stubHookTail(f)
 	err := TLS().Apply(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil {
 		t.Fatal("a failed group must fail the step")
@@ -1878,7 +1884,7 @@ func TestTLSApplyContinuesAfterUnitFailure(t *testing.T) {
 	if !ok || !strings.Contains(string(w.Content), "ssl_certificate /etc/letsencrypt/live/blog.example.net/fullchain.pem;") {
 		t.Error("the second group's swap must write its HTTPS blocks")
 	}
-	assertNoTLSTail(t, f)
+	assertHookWithoutSweep(t, f)
 }
 
 func TestTLSApplyNamesEveryFailedUnit(t *testing.T) {
@@ -1900,6 +1906,7 @@ func TestTLSApplyNamesEveryFailedUnit(t *testing.T) {
 	f.On("test -e "+shQuote("/etc/letsencrypt/live/blog.example.net/fullchain.pem"), bssh.Result{ExitCode: 1})
 	f.On("rm -f "+shQuote("/var/lib/berth/nginx.reloaded"), bssh.Result{})
 	f.On("nginx -t", bssh.Result{ExitCode: 1, Stderr: "emerg"})
+	stubHookTail(f)
 	err := TLS().Apply(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil {
 		t.Fatal("failed units must fail the step")
@@ -1910,7 +1917,7 @@ func TestTLSApplyNamesEveryFailedUnit(t *testing.T) {
 	if err.Error() != want {
 		t.Errorf("Apply() =\n%s\nwant\n%s", err, want)
 	}
-	assertNoTLSTail(t, f)
+	assertHookWithoutSweep(t, f)
 }
 
 func TestTLSApplyContinuesToNextSiteAfterFailure(t *testing.T) {
@@ -2460,5 +2467,423 @@ func TestSweepKeepsConfCopiedFromAnotherLineage(t *testing.T) {
 	}
 	if got := sweepPlan(t, s, host(own)); !reflect.DeepEqual(got, want) {
 		t.Errorf("sweep = %v, want %v", got, want)
+	}
+}
+
+// stubHookTail stubs Apply's deploy-hook convergence on a Let's Encrypt
+// host — certbot installed, the hook absent (written), the timer — without
+// the orphan-discovery probes, so a sweep attempt fails as unstubbed.
+func stubHookTail(f *bssh.FakeRunner) {
+	f.On("dpkg -s certbot", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	f.On("cat "+shQuote(certbotDeployHookPath), bssh.Result{ExitCode: 1})
+	f.On("systemctl enable --now certbot.timer", bssh.Result{})
+}
+
+// assertHookWithoutSweep fails unless Apply converged the deploy hook (the
+// hook written) while skipping the orphan sweep (no discovery probe ran).
+func assertHookWithoutSweep(t *testing.T, f *bssh.FakeRunner) {
+	t.Helper()
+	if _, ok := writtenFile(f, certbotDeployHookPath); !ok {
+		t.Error("with alias groups a failed unit must not keep the renewal deploy hook from converging")
+	}
+	for _, c := range f.Calls() {
+		if strings.Contains(c.Cmd, "find ") || strings.HasPrefix(c.Cmd, "certbot delete") {
+			t.Errorf("a failed unit must still stop the orphan sweep; ran %q", c.Cmd)
+		}
+	}
+}
+
+func TestTLSApplyConvergesHookDespiteFailedAliasGroup(t *testing.T) {
+	// One alias group keeps failing: every other certificate still renews
+	// on disk, so the deploy hook (nginx reload after renewal) and the timer
+	// must converge anyway — otherwise the panel expires at ~day 90 behind a
+	// renewed file. The sweep still waits for a run without failures.
+	s := tlsAliasServer(shopNames())
+	withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+	run := func(timer bssh.Result) (*bssh.FakeRunner, error) {
+		f := bssh.NewFakeRunner()
+		f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
+			certbotLineage("app.example.com", []string{"app.example.com"}, time.Now().Add(60*24*time.Hour)),
+		)})
+		f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
+		f.On(shopCertonly, bssh.Result{ExitCode: 1, Stderr: "Some challenges have failed."})
+		stubHookTail(f)
+		f.On("systemctl enable --now certbot.timer", timer)
+		return f, TLS().Apply(context.Background(), provision.RunCtx{}, s, f)
+	}
+	f, err := run(bssh.Result{})
+	if err == nil || err.Error() != "certbot certonly for shop.example.net: Some challenges have failed." {
+		t.Fatalf("Apply() = %v, want the group's own error", err)
+	}
+	assertHookWithoutSweep(t, f)
+	if countCalls(f, "systemctl enable --now certbot.timer") != 1 {
+		t.Error("the renewal timer must be enabled despite the failed group")
+	}
+
+	// A hook-convergence error joins the unit errors.
+	f, err = run(bssh.Result{ExitCode: 1, Stderr: "unit masked"})
+	if err == nil || !strings.Contains(err.Error(), "certbot certonly for shop.example.net") || !strings.Contains(err.Error(), "enable certbot.timer: unit masked") {
+		t.Fatalf("Apply() = %v, want both the group's error and the timer's", err)
+	}
+	assertHookWithoutSweep(t, f)
+}
+
+func TestAliasDNSGate(t *testing.T) {
+	const host = "203.0.113.10"
+	table := map[string][]string{
+		host:                   {host},
+		"dual.example.com":     {host, "2001:db8::10"},
+		"shop.example.net":     {host},
+		"v6.example.net":       {host, "2001:db8::10"},
+		"stray.example.net":    {host, "2001:db8::99"},
+		"other.example.net":    {host, "203.0.113.99"},
+		"away.example.net":     {"203.0.113.99"},
+		"only-v6.example.net":  {"2001:db8::10"},
+		"empty.example.net":    {},
+		"v6-short.example.net": {host, "2001:0db8:0000:0000:0000:0000:0000:0010"},
+	}
+	withResolver(t, func(name string) ([]string, error) {
+		if a, ok := table[name]; ok {
+			return a, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+	})
+	unit := func(names ...string) config.CertUnit {
+		return config.CertUnit{Key: names[0], Names: names, Mode: "letsencrypt", Alias: true}
+	}
+	cases := []struct {
+		name      string
+		host      string
+		u         config.CertUnit
+		skip      string // substring of the skip reason; "" = not skipped
+		noteMatch string // substring every note must carry; "" = no notes
+		noteCount int
+	}{
+		{"all on a v4 host", host, unit("shop.example.net"), "", "", 0},
+		{"all on a dual-stack host", "dual.example.com", unit("v6.example.net", "shop.example.net"), "", "", 0},
+		{"v6 spelled out matches", "dual.example.com", unit("v6-short.example.net"), "", "", 0},
+		{"stray AAAA on a dual-stack host", "dual.example.com", unit("shop.example.net", "stray.example.net"), "2001:db8::99", "", 0},
+		{"stray A beside the host's", host, unit("other.example.net"), "203.0.113.99", "", 0},
+		{"AAAA on a v4-only host is a note", host, unit("stray.example.net"), "", "2001:db8::99", 1},
+		{"nothing on the host", host, unit("away.example.net"), "away.example.net does not resolve to 203.0.113.10", "", 0},
+		{"only an uncheckable family", host, unit("only-v6.example.net"), "only-v6.example.net does not resolve to 203.0.113.10", "", 0},
+		{"no address", host, unit("empty.example.net"), "does not resolve", "", 0},
+		{"nxdomain", host, unit("missing.example.net"), "does not resolve", "", 0},
+		{"host does not resolve", "gone.example.org", unit("shop.example.net"), "does not resolve", "", 0},
+		{"name is the host", "shop.example.net", unit("shop.example.net"), "", "", 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			v := aliasDNSGate(c.u, c.host)
+			if (v.skip == "") != (c.skip == "") || !strings.Contains(v.skip, c.skip) {
+				t.Errorf("skip = %q, want %q", v.skip, c.skip)
+			}
+			if len(v.notes) != c.noteCount {
+				t.Fatalf("notes = %q, want %d", v.notes, c.noteCount)
+			}
+			for _, n := range v.notes {
+				if !strings.Contains(n, c.noteMatch) || !strings.Contains(n, "IPv6") {
+					t.Errorf("note %q must name %s and its family", n, c.noteMatch)
+				}
+			}
+		})
+	}
+}
+
+// tlsAliasDNSRun runs Apply for the shop group (the primary's certificate
+// valid) with the given resolver table; a missing name fails like NXDOMAIN.
+func tlsAliasDNSRun(t *testing.T, table map[string][]string) (f *bssh.FakeRunner, warned, unconverged []string, err error) {
+	t.Helper()
+	s := tlsAliasServer(shopNames())
+	withResolver(t, func(name string) ([]string, error) {
+		if a, ok := table[name]; ok {
+			return a, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+	})
+	f = bssh.NewFakeRunner()
+	stubLEHookTail(f)
+	f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
+		certbotLineage("app.example.com", []string{"app.example.com"}, time.Now().Add(60*24*time.Hour)),
+	)})
+	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
+	f.On(shopCertonly, bssh.Result{})
+	f.On("test -e "+shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem"), bssh.Result{})
+	stubSwap(f)
+	rc := provision.RunCtx{
+		Warn:            func(msg string) { warned = append(warned, msg) },
+		NoteUnconverged: func(reason string) { unconverged = append(unconverged, reason) },
+	}
+	err = TLS().Apply(context.Background(), rc, s, f)
+	return f, warned, unconverged, err
+}
+
+func TestTLSApplySkipsAliasGroupWithStrayAAAA(t *testing.T) {
+	// The host has IPv6, the group's A record is right, but one name also
+	// carries an AAAA record pointing elsewhere: Let's Encrypt would try that
+	// address first and fail, so the group is skipped like any DNS miss.
+	f, warned, unconverged, err := tlsAliasDNSRun(t, map[string][]string{
+		"203.0.113.10":         {"203.0.113.10", "2001:db8::10"},
+		"shop.example.net":     {"203.0.113.10", "2001:db8::10"},
+		"www.shop.example.net": {"203.0.113.10", "2001:db8::99"},
+	})
+	if err != nil {
+		t.Fatalf("a DNS skip must not fail the step; got %v", err)
+	}
+	if countCalls(f, shopCertonly) != 0 {
+		t.Error("no certbot call may run for a group with a stray AAAA record")
+	}
+	want := "skipping TLS for alias group shop.example.net: www.shop.example.net also resolves to 2001:db8::99, which is not an address of 203.0.113.10"
+	if len(warned) != 1 || warned[0] != want {
+		t.Errorf("warnings = %q, want [%q]", warned, want)
+	}
+	if len(unconverged) != 1 || !strings.Contains(unconverged[0], "2001:db8::99") {
+		t.Errorf("the skip must mark the run unconverged naming the address; got %q", unconverged)
+	}
+}
+
+func TestTLSApplyWarnsOnUncheckableAAAA(t *testing.T) {
+	// The host resolves to IPv4 only (an IPv4 literal in the config, say),
+	// so an AAAA record of a name cannot be compared: the group is issued,
+	// with a warning naming the address.
+	f, warned, unconverged, err := tlsAliasDNSRun(t, map[string][]string{
+		"203.0.113.10":         {"203.0.113.10"},
+		"shop.example.net":     {"203.0.113.10"},
+		"www.shop.example.net": {"203.0.113.10", "2001:db8::99"},
+	})
+	if err != nil {
+		t.Fatalf("Apply() = %v", err)
+	}
+	if countCalls(f, shopCertonly) != 1 {
+		t.Error("an uncheckable AAAA record must not skip the group")
+	}
+	if len(warned) != 1 || !strings.Contains(warned[0], "shop.example.net") || !strings.Contains(warned[0], "2001:db8::99") ||
+		!strings.Contains(warned[0], "www.shop.example.net") || !strings.Contains(warned[0], "IPv6") {
+		t.Errorf("warnings = %q, want one naming the group, the name, the IPv6 address", warned)
+	}
+	if len(unconverged) != 0 {
+		t.Errorf("an issued group must not mark the run unconverged; got %q", unconverged)
+	}
+}
+
+func TestTLSApplyAliasAddressesOnHostIssueSilently(t *testing.T) {
+	f, warned, _, err := tlsAliasDNSRun(t, map[string][]string{
+		"203.0.113.10":         {"203.0.113.10", "2001:db8::10"},
+		"shop.example.net":     {"203.0.113.10", "2001:db8::10"},
+		"www.shop.example.net": {"2001:db8::10", "203.0.113.10"},
+	})
+	if err != nil {
+		t.Fatalf("Apply() = %v", err)
+	}
+	if countCalls(f, shopCertonly) != 1 || len(warned) != 0 {
+		t.Errorf("every address on the host: want the group issued without warnings; certonly %d, warnings %q", countCalls(f, shopCertonly), warned)
+	}
+}
+
+func TestTLSApplyPrimaryKeepsAnyAddressRule(t *testing.T) {
+	// The site's own domain keeps today's rule: one address on the host is
+	// enough, a stray AAAA beside it does not stop the issuance (G6).
+	s := tlsServer()
+	withResolver(t, func(name string) ([]string, error) {
+		if name == "app.example.com" {
+			return []string{s.Host, "2001:db8::99"}, nil
+		}
+		return []string{s.Host, "2001:db8::10"}, nil
+	})
+	f := bssh.NewFakeRunner()
+	stubLEHookTail(f)
+	f.On("certbot certificates", bssh.Result{ExitCode: 0, Stdout: "No certificates found.\n"})
+	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
+	f.On(primaryCertonly, bssh.Result{})
+	stubSwap(f)
+	if err := TLS().Apply(context.Background(), provision.RunCtx{}, s, f); err != nil {
+		t.Fatalf("Apply() = %v", err)
+	}
+	if countCalls(f, primaryCertonly) != 1 {
+		t.Error("the primary must be issued under today's any-address rule")
+	}
+}
+
+// foreignRenewalConf is a renewal conf certbot wrote for a lineage berth did
+// not issue (the nginx authenticator).
+func foreignRenewalConf(name string) string {
+	return "archive_dir = /etc/letsencrypt/archive/" + name + "\n" +
+		"cert = /etc/letsencrypt/live/" + name + "/cert.pem\n" +
+		"[renewalparams]\nauthenticator = nginx\ninstaller = nginx\n"
+}
+
+func TestTLSApplyRefusesForeignLineageForAliasKey(t *testing.T) {
+	// A lineage named like the group's key exists, but berth did not issue
+	// it: re-issuing it would drop the names its owner put in it. The group
+	// fails on its own; the primary is unaffected.
+	s := tlsAliasServer(shopNames())
+	withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+	later := time.Now().Add(60 * 24 * time.Hour)
+	run := func(conf string) (*bssh.FakeRunner, error) {
+		f := bssh.NewFakeRunner()
+		f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
+			certbotLineage("app.example.com", []string{"app.example.com"}, later),
+			certbotLineage("shop.example.net", []string{"shop.example.net", "admin.example.org"}, later),
+		)})
+		f.On("cat "+shQuote("/etc/letsencrypt/renewal/shop.example.net.conf"), bssh.Result{Stdout: conf})
+		f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
+		f.On(shopCertonly, bssh.Result{})
+		f.On("test -e "+shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem"), bssh.Result{})
+		stubSwap(f)
+		stubLEHookTail(f)
+		return f, TLS().Apply(context.Background(), provision.RunCtx{}, s, f)
+	}
+	f, err := run(foreignRenewalConf("shop.example.net"))
+	if err == nil || !strings.Contains(err.Error(), "shop.example.net") || !strings.Contains(err.Error(), "not berth's") {
+		t.Fatalf("Apply() = %v, want the group refused for a foreign lineage", err)
+	}
+	for _, c := range f.Calls() {
+		if strings.HasPrefix(c.Cmd, "certbot certonly") {
+			t.Errorf("a foreign lineage must never be re-issued; ran %q", c.Cmd)
+		}
+	}
+	if len(f.Writes()) != 1 || f.Writes()[0].Path != certbotDeployHookPath {
+		t.Errorf("only the deploy hook may be written; writes %v", f.Writes())
+	}
+
+	// The same lineage with berth's own renewal conf is re-issued as before.
+	f, err = run(certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", "shop.example.net"))
+	if err != nil {
+		t.Fatalf("Apply() = %v", err)
+	}
+	if countCalls(f, shopCertonly) != 1 {
+		t.Error("berth's own lineage with changed names must be re-issued")
+	}
+}
+
+func TestTLSCheckReportsForeignLineageForAliasKey(t *testing.T) {
+	s := tlsAliasServer(shopNames())
+	later := time.Now().Add(60 * 24 * time.Hour)
+	f := bssh.NewFakeRunner()
+	stubNoTLSOrphans(f)
+	f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
+		certbotLineage("app.example.com", []string{"app.example.com"}, later),
+		certbotLineage("shop.example.net", []string{"shop.example.net"}, later),
+	)})
+	f.On("cat "+shQuote("/etc/letsencrypt/renewal/shop.example.net.conf"), bssh.Result{Stdout: foreignRenewalConf("shop.example.net")})
+	cr, err := TLS().Check(context.Background(), provision.RunCtx{}, s, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.Satisfied || !strings.Contains(cr.Reason, "not berth's") || !strings.Contains(cr.Reason, "shop.example.net") {
+		t.Fatalf("Check = %+v, want unsatisfied naming the foreign lineage", cr)
+	}
+	if len(cr.Changes) != 1 || !strings.HasPrefix(cr.Changes[0], "fix: ") || !strings.Contains(cr.Changes[0], "not berth's") {
+		t.Errorf("Changes = %q, want one fix: line naming the conflict (no issuance planned)", cr.Changes)
+	}
+	if len(f.Writes()) != 0 {
+		t.Errorf("Check must not write; writes %v", f.Writes())
+	}
+}
+
+// reorderedShop is the shop group re-keyed by a reorder: its key, the first
+// name, is now www.shop.example.net.
+func reorderedShop() []string { return []string{"www.shop.example.net", "shop.example.net"} }
+
+// stubReorderHost models a host after the reorder: the primary and the old
+// shop.example.net lineage (both names mapped to its webroot) are valid; no
+// lineage for the new key exists yet.
+func stubReorderHost(f *bssh.FakeRunner) {
+	later := time.Now().Add(60 * 24 * time.Hour)
+	stubSweepHost(f, []hostLineage{
+		primaryLineage(),
+		{"shop.example.net", certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...)},
+	}, []string{"app.example.com", "shop.example.net", "www.shop.example.net"}, nil)
+	f.On("certbot certificates", bssh.Result{Stdout: certbotFound(
+		certbotLineage("app.example.com", []string{"app.example.com"}, later),
+		certbotLineage("shop.example.net", shopNames(), later),
+	)})
+	f.On("dpkg -s certbot", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	f.On("cat "+shQuote(certbotDeployHookPath), bssh.Result{ExitCode: 1})
+	f.On("systemctl enable --now certbot.timer", bssh.Result{})
+}
+
+const wwwShopCertonly = "certbot certonly --webroot -w /var/www/berth-acme/www.shop.example.net -d www.shop.example.net -d shop.example.net --cert-name www.shop.example.net --agree-tos -m 'ops@example.com' --non-interactive --server https://acme-v02.api.letsencrypt.org/directory"
+
+func TestTLSApplyDefersPredecessorSweepWhileReplacementSkipped(t *testing.T) {
+	// The group was reordered while its new first name does not resolve to
+	// the host yet: the new key is skipped for DNS, so the old, still valid
+	// lineage and its webroot stay until the new key is issued.
+	s := tlsAliasServer(reorderedShop())
+	withResolver(t, func(name string) ([]string, error) {
+		if name == "www.shop.example.net" {
+			return []string{"203.0.113.99"}, nil
+		}
+		return []string{s.Host}, nil
+	})
+	f := bssh.NewFakeRunner()
+	stubReorderHost(f)
+	var warned []string
+	rc := provision.RunCtx{Warn: func(msg string) { warned = append(warned, msg) }, NoteUnconverged: func(string) {}}
+	if err := TLS().Apply(context.Background(), rc, s, f); err != nil {
+		t.Fatalf("Apply() = %v", err)
+	}
+	for _, c := range f.Calls() {
+		if strings.HasPrefix(c.Cmd, "certbot delete") || strings.HasPrefix(c.Cmd, "rm -rf") || strings.HasPrefix(c.Cmd, "certbot certonly") {
+			t.Errorf("the predecessor of a skipped group must be kept; ran %q", c.Cmd)
+		}
+	}
+	found := false
+	for _, w := range warned {
+		if strings.Contains(w, "shop.example.net") && strings.Contains(w, "deferred") && strings.Contains(w, "www.shop.example.net") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("warnings = %q, want one saying the deletion of shop.example.net waits for www.shop.example.net", warned)
+	}
+
+	// Check's dry-run preview agrees: no deletion of the kept lineage.
+	c := bssh.NewFakeRunner()
+	stubReorderHost(c)
+	cr, err := TLS().Check(context.Background(), provision.RunCtx{}, s, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range cr.Changes {
+		if strings.Contains(ch, "shop.example.net") && (strings.HasPrefix(ch, "certbot delete") || strings.HasPrefix(ch, "rm -rf")) {
+			t.Errorf("Check previews a sweep Apply defers: %q (all: %q)", ch, cr.Changes)
+		}
+	}
+}
+
+func TestTLSApplySweepsPredecessorOnceReplacementIssued(t *testing.T) {
+	// The same reorder with every name resolving: the new key is issued and
+	// the old lineage is swept in the same run, as before.
+	s := tlsAliasServer(reorderedShop())
+	withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+	f := bssh.NewFakeRunner()
+	stubReorderHost(f)
+	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
+	f.On(wwwShopCertonly, bssh.Result{})
+	f.On("test -e "+shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem"), bssh.Result{})
+	stubSwap(f)
+	f.On("certbot delete --cert-name 'shop.example.net' -n", bssh.Result{})
+	f.On("rm -rf '/var/www/berth-acme/shop.example.net'", bssh.Result{})
+	if err := TLS().Apply(context.Background(), provision.RunCtx{}, s, f); err != nil {
+		t.Fatalf("Apply() = %v", err)
+	}
+	if countCalls(f, wwwShopCertonly) != 1 || countCalls(f, "certbot delete --cert-name 'shop.example.net' -n") != 1 ||
+		countCalls(f, "rm -rf '/var/www/berth-acme/shop.example.net'") != 1 {
+		t.Errorf("want the new key issued and the old lineage swept with its webroot; calls %v", f.Calls())
+	}
+
+	c := bssh.NewFakeRunner()
+	stubReorderHost(c)
+	cr, err := TLS().Check(context.Background(), provision.RunCtx{}, s, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"issue letsencrypt certificate for www.shop.example.net", "install 443 server block",
+		"certbot delete --cert-name shop.example.net", "rm -rf /var/www/berth-acme/shop.example.net",
+	}
+	if !reflect.DeepEqual(cr.Changes, want) {
+		t.Errorf("Changes = %q, want %q", cr.Changes, want)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,11 +26,12 @@ const certRenewWindow = 30 * 24 * time.Hour
 const certbotDeployHookPath = "/etc/letsencrypt/renewal-hooks/deploy/berth-nginx-reload"
 
 // tlsLineage is one berth-owned Let's Encrypt lineage slated for the orphan
-// sweep: its certbot cert name plus the berth-webroot DOMAIN names its
-// renewal conf references.
+// sweep: its certbot cert name, the berth-webroot DOMAIN names its renewal
+// conf references, and the names its [[webroot_map]] lists.
 type tlsLineage struct {
 	name     string
 	webroots []string
+	domains  []string
 }
 
 // renewalConf is parseRenewalConf's verdict about one lineage. Ownership and
@@ -260,6 +262,50 @@ func (o tlsOrphans) changes() []string {
 	return out
 }
 
+// deferredLineage is an orphan lineage the sweep keeps for now, and the alias
+// group whose issuance it waits for.
+type deferredLineage struct{ name, key string }
+
+// deferFor withholds from the sweep every orphan lineage that may still be
+// the only certificate of an alias group skipped for DNS this run: one whose
+// [[webroot_map]] names or webroot references include a name of such a
+// group (skipped maps every name of every skipped group to the group's key).
+// That is the predecessor of a re-keyed group — reordered, or its first name
+// dropped — while the new key cannot be issued yet. The webroots those
+// lineages reference stay with them. Retention only: the sweep can only
+// shrink, and a run that issues the new key sweeps them as before.
+func (o tlsOrphans) deferFor(skipped map[string]string) (tlsOrphans, []deferredLineage) {
+	if len(skipped) == 0 || len(o.lineages) == 0 {
+		return o, nil
+	}
+	var deferred []deferredLineage
+	keptRefs := map[string]bool{}
+	out := tlsOrphans{sslDirs: o.sslDirs}
+	for _, l := range o.lineages {
+		key := ""
+		for _, n := range slices.Concat(l.domains, l.webroots) {
+			if k, ok := skipped[n]; ok {
+				key = k
+				break
+			}
+		}
+		if key == "" {
+			out.lineages = append(out.lineages, l)
+			continue
+		}
+		deferred = append(deferred, deferredLineage{name: l.name, key: key})
+		for _, d := range l.webroots {
+			keptRefs[d] = true
+		}
+	}
+	for _, d := range o.webroots {
+		if !keptRefs[d] {
+			out.webroots = append(out.webroots, d)
+		}
+	}
+	return out, deferred
+}
+
 // tlsNameSets returns the two name sets the orphan sweep keys on. kept names
 // what berth renders and creates on the host: every site domain plus every
 // alias group's key (config.CertUnits), of every site — SSL or not, since
@@ -334,7 +380,7 @@ func discoverTLSOrphans(ctx context.Context, r bssh.Runner, s *config.Server) (t
 			shielded = true
 		}
 		if pc.owned && !kept[name] && !shielded {
-			o.lineages = append(o.lineages, tlsLineage{name: name, webroots: pc.refs})
+			o.lineages = append(o.lineages, tlsLineage{name: name, webroots: pc.refs, domains: pc.domains})
 			continue
 		}
 		// The lineage stays (kept name, shielded, or foreign): the
@@ -403,6 +449,15 @@ func (tls) Check(ctx context.Context, rc provision.RunCtx, s *config.Server, r b
 	if err != nil {
 		return provision.CheckResult{}, err
 	}
+	if len(orphans.lineages) > 0 {
+		// Preview exactly the sweep Apply runs: a lineage it defers for a
+		// group skipped for DNS (deferFor) is not shown as deleted.
+		skipped, err := aliasDNSSkips(ctx, rc, s, r)
+		if err != nil {
+			return provision.CheckResult{}, err
+		}
+		orphans, _ = orphans.deferFor(skipped)
+	}
 	orphanChanges := orphans.changes()
 	for _, site := range s.Sites {
 		if !site.SSL {
@@ -415,19 +470,22 @@ func (tls) Check(ctx context.Context, rc provision.RunCtx, s *config.Server, r b
 			if err != nil {
 				return provision.CheckResult{}, err
 			}
-			// A staging cert under a production run must be replaced. Conversely a
-			// production cert satisfies a --ssl-staging run (a staging run must
-			// never issue or replace it) — UNLESS it has already expired, which a
-			// staging run cannot repair, so that is a loud error. The same holds
-			// for an alias group's production lineage whose names changed: only
-			// a production run re-issues it.
-			needsReplace := testCert && !rc.SSLStaging
-			prodCertUnderStagingRun := rc.SSLStaging && found && !testCert && u.Mode == "letsencrypt"
-			if prodCertUnderStagingRun && expired {
-				return provision.CheckResult{}, fmt.Errorf("production certificate for %s has expired and a --ssl-staging run cannot renew it; re-run without --ssl-staging", u.Key)
+			issue, needsReplace, err := unitIssue(rc, u, found, valid, expired, testCert)
+			if err != nil {
+				return provision.CheckResult{}, err
 			}
-			if (valid && !needsReplace) || prodCertUnderStagingRun {
+			if !issue {
 				continue
+			}
+			if u.Alias && u.Mode == "letsencrypt" && found {
+				// Apply refuses to re-issue a lineage berth did not issue.
+				refusal, err := foreignAliasLineage(ctx, r, u)
+				if err != nil {
+					return provision.CheckResult{}, err
+				}
+				if refusal != "" {
+					return provision.CheckResult{Satisfied: false, Reason: refusal, Changes: append([]string{"fix: " + refusal}, orphanChanges...)}, nil
+				}
 			}
 			reason := "no valid certificate for " + u.Key
 			changes := []string{"issue " + u.Mode + " certificate for " + u.Key, "install 443 server block"}
@@ -509,18 +567,29 @@ func (tls) Check(ctx context.Context, rc provision.RunCtx, s *config.Server, r b
 // converges the deploy hook. One unit's failure never stops another unit: a
 // failing unit (certbot, openssl, the vhost swap) is recorded and the loop
 // goes on; if any failed, the step returns one error naming every failed
-// unit BEFORE the sweep and the hook — exactly as an error skipped them
-// before units existed. A config with one site and no aliases therefore
-// behaves, and fails, exactly as it always did.
+// unit, and the orphan sweep waits for a run without failures. The deploy
+// hook and the renewal timer wait for it too in a config without alias
+// groups — so a config with one site and no aliases behaves, and fails,
+// exactly as it always did — but not in a config with alias groups: one
+// group failing run after run must not keep every other certificate from
+// being reloaded after its renewal. That hook error, if any, joins the unit
+// errors.
 func (st tls) Apply(ctx context.Context, rc provision.RunCtx, s *config.Server, r bssh.Runner) error {
 	var fails []unitFailure
+	skipped := map[string]string{} // every name of every group skipped for DNS -> its key
 units:
 	for _, site := range s.Sites {
 		if !site.SSL {
 			continue
 		}
 		for _, u := range site.CertUnits() {
-			if err := st.applyUnit(ctx, rc, s, site, u, r); err != nil {
+			dnsSkipped, err := st.applyUnit(ctx, rc, s, site, u, r)
+			if dnsSkipped {
+				for _, n := range u.Names {
+					skipped[n] = u.Key
+				}
+			}
+			if err != nil {
 				fails = append(fails, unitFailure{unit: u, err: err})
 				if ctx.Err() != nil {
 					// Cancelled (interrupt, or the host session lock was lost):
@@ -532,13 +601,37 @@ units:
 		}
 	}
 	if len(fails) > 0 {
-		return joinUnitFailures(fails)
+		unitsErr := joinUnitFailures(fails)
+		if !hasAliasGroups(s) || ctx.Err() != nil {
+			return unitsErr
+		}
+		if err := convergeDeployHook(ctx, rc, s, r); err != nil {
+			return errors.Join(unitsErr, err)
+		}
+		return unitsErr
 	}
-	if err := st.sweepOrphans(ctx, rc, s, r); err != nil {
+	if err := st.sweepOrphans(ctx, rc, s, r, skipped); err != nil {
 		return err
 	}
-	// Converge the renewal deploy hook regardless of whether any cert was
-	// (re)issued this run — an already-provisioned LE host must pick it up.
+	return convergeDeployHook(ctx, rc, s, r)
+}
+
+// hasAliasGroups reports whether any site of the config declares an alias
+// group — the configs whose failed units no longer hold the deploy hook back.
+func hasAliasGroups(s *config.Server) bool {
+	for _, site := range s.Sites {
+		if len(site.Aliases) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// convergeDeployHook converges the renewal deploy hook and the certbot
+// timer regardless of whether any cert was (re)issued this run — an
+// already-provisioned LE host must pick them up — and drift-removes a
+// berth hook once no site or group uses Let's Encrypt.
+func convergeDeployHook(ctx context.Context, rc provision.RunCtx, s *config.Server, r bssh.Runner) error {
 	if anyLetsEncrypt(s) {
 		installed, err := pkgInstalled(ctx, r, "certbot")
 		if err != nil {
@@ -563,22 +656,43 @@ units:
 				return fmt.Errorf("enable certbot.timer: %s", res.Stderr)
 			}
 		}
-	} else {
-		// Drift-removal, marker-guarded: never delete a foreign file, even
-		// with --force (same contract as the scheduler cron removal).
-		present, err := managedFilePresent(ctx, r, certbotDeployHookPath)
-		if err != nil {
+		return nil
+	}
+	// Drift-removal, marker-guarded: never delete a foreign file, even
+	// with --force (same contract as the scheduler cron removal).
+	present, err := managedFilePresent(ctx, r, certbotDeployHookPath)
+	if err != nil {
+		return err
+	}
+	if present {
+		if res, err := r.Run(ctx, "rm -f "+shQuote(certbotDeployHookPath), nil); err != nil {
 			return err
-		}
-		if present {
-			if res, err := r.Run(ctx, "rm -f "+shQuote(certbotDeployHookPath), nil); err != nil {
-				return err
-			} else if res.ExitCode != 0 {
-				return fmt.Errorf("remove certbot deploy hook: %s", res.Stderr)
-			}
+		} else if res.ExitCode != 0 {
+			return fmt.Errorf("remove certbot deploy hook: %s", res.Stderr)
 		}
 	}
 	return nil
+}
+
+// unitIssue decides from one cert unit's certificate state whether a run
+// (re)issues it, and whether as the --force-renewal replacement of a
+// staging certificate. A staging cert under a production run must be
+// replaced. Conversely a production cert satisfies a --ssl-staging run (a
+// staging run must never issue or replace it) — UNLESS it has already
+// expired, which a staging run cannot repair, so that is a loud error. The
+// same holds for an alias group's production lineage whose names changed:
+// only a production run re-issues it. Check, Apply and the DNS-skip preview
+// all decide through it.
+func unitIssue(rc provision.RunCtx, u config.CertUnit, found, valid, expired, testCert bool) (issue, replace bool, err error) {
+	needsReplace := testCert && !rc.SSLStaging
+	prodCertUnderStagingRun := rc.SSLStaging && found && !testCert && u.Mode == "letsencrypt"
+	if prodCertUnderStagingRun && expired {
+		return false, false, fmt.Errorf("production certificate for %s has expired and a --ssl-staging run cannot renew it; re-run without --ssl-staging", u.Key)
+	}
+	if (valid && !needsReplace) || prodCertUnderStagingRun {
+		return false, false, nil
+	}
+	return true, needsReplace, nil
 }
 
 // applyUnit converges one cert unit: nothing when its certificate is valid,
@@ -586,36 +700,46 @@ units:
 // the site's vhost swap. The site's own domain (the primary unit) keeps
 // today's DNS rules: skip with a warning only when no certificate exists
 // yet, error otherwise. An alias group is skipped with a warning whenever
-// one of its names does not resolve to the host, whether or not a
-// certificate exists — alias names are customer-controlled DNS (a stray
-// AAAA, a moved zone, a name added before its record), and a still-valid
-// certificate keeps serving while Check keeps reporting the group.
-func (st tls) applyUnit(ctx context.Context, rc provision.RunCtx, s *config.Server, site config.Site, u config.CertUnit, r bssh.Runner) error {
+// aliasDNSGate refuses it, whether or not a certificate exists — alias names
+// are customer-controlled DNS (a stray AAAA, a moved zone, a name added
+// before its record), and a still-valid certificate keeps serving while
+// Check keeps reporting the group; dnsSkipped reports that skip, so the
+// sweep can keep the group's predecessor lineage. An alias group whose
+// lineage exists but is not berth's (foreignAliasLineage) fails instead of
+// being re-issued.
+func (st tls) applyUnit(ctx context.Context, rc provision.RunCtx, s *config.Server, site config.Site, u config.CertUnit, r bssh.Runner) (dnsSkipped bool, err error) {
 	found, valid, expired, testCert, err := unitCertStatus(ctx, r, u)
 	if err != nil {
-		return err
+		return false, err
 	}
-	needsReplace := testCert && !rc.SSLStaging
-	prodCertUnderStagingRun := rc.SSLStaging && found && !testCert && u.Mode == "letsencrypt"
-	if prodCertUnderStagingRun && expired {
-		return fmt.Errorf("production certificate for %s has expired and a --ssl-staging run cannot renew it; re-run without --ssl-staging", u.Key)
-	}
-	if (valid && !needsReplace) || prodCertUnderStagingRun {
-		return nil
+	issue, needsReplace, err := unitIssue(rc, u, found, valid, expired, testCert)
+	if err != nil || !issue {
+		return false, err
 	}
 	if u.Mode == "selfsigned" {
 		// No DNS / ACME needed for a self-signed certificate.
-		return st.issueSelfSigned(ctx, s, site, u, r)
+		return false, st.issueSelfSigned(ctx, s, site, u, r)
 	}
 	// Let's Encrypt: every name must resolve to this host or certbot will
 	// fail the ACME challenge.
 	if u.Alias {
-		for _, name := range u.Names {
-			if !dnsPointsAtHost(name, s.Host) {
-				rc.Warnf("skipping TLS for alias group %s: %s does not resolve to %s", u.Key, name, s.Host)
-				rc.MarkUnconverged(fmt.Sprintf("tls skipped issuance for alias group %s: %s does not resolve to %s", u.Key, name, s.Host))
-				return nil
+		gate := aliasDNSGate(u, s.Host)
+		if gate.skip != "" {
+			rc.Warnf("skipping TLS for alias group %s: %s", u.Key, gate.skip)
+			rc.MarkUnconverged(fmt.Sprintf("tls skipped issuance for alias group %s: %s", u.Key, gate.skip))
+			return true, nil
+		}
+		if found {
+			refusal, err := foreignAliasLineage(ctx, r, u)
+			if err != nil {
+				return false, err
 			}
+			if refusal != "" {
+				return false, errors.New(refusal)
+			}
+		}
+		for _, note := range gate.notes {
+			rc.Warnf("alias group %s: %s", u.Key, note)
 		}
 	} else if !dnsPointsAtHost(site.Domain, s.Host) {
 		if found {
@@ -623,7 +747,7 @@ func (st tls) applyUnit(ctx context.Context, rc provision.RunCtx, s *config.Serv
 			// production cert due for renewal): skipping would report
 			// Applied while the host stays unconverged, drifting forever.
 			// Only a genuine fresh box (no cert yet) may skip with a warning.
-			return fmt.Errorf("cannot issue or renew the certificate for %s: it does not resolve to %s; point DNS at the host (or, for a staging cert, re-run with --ssl-staging to keep it)", site.Domain, s.Host)
+			return false, fmt.Errorf("cannot issue or renew the certificate for %s: it does not resolve to %s; point DNS at the host (or, for a staging cert, re-run with --ssl-staging to keep it)", site.Domain, s.Host)
 		}
 		// Fresh issue on a box without DNS yet: skip with a warning (the
 		// operator may be staging behind a proxy); do not abort the run.
@@ -631,9 +755,65 @@ func (st tls) applyUnit(ctx context.Context, rc provision.RunCtx, s *config.Serv
 		// step must withhold its "full pipeline completed" attestation.
 		rc.Warnf("skipping TLS for %s: it does not resolve to %s", site.Domain, s.Host)
 		rc.MarkUnconverged(fmt.Sprintf("tls skipped issuance for %s: it does not resolve to %s", site.Domain, s.Host))
-		return nil
+		return false, nil
 	}
-	return st.issue(ctx, rc, s, site, u, r, needsReplace)
+	return false, st.issue(ctx, rc, s, site, u, r, needsReplace)
+}
+
+// foreignAliasLineage returns the refusal for an alias group whose Let's
+// Encrypt lineage — the one named by its key, which exists — berth did not
+// issue: its renewal conf is not berth-owned (parseLineageConf). Re-issuing
+// it with the group's names would drop whatever names its owner put in it,
+// so berth never does; the operator renames or removes that lineage, or
+// makes another name the group's first. "" when the lineage is berth's. The
+// read is the same `cat` of the conf orphan discovery runs.
+func foreignAliasLineage(ctx context.Context, r bssh.Runner, u config.CertUnit) (string, error) {
+	conf := letsencryptRenewalDir + "/" + u.Key + ".conf"
+	res, err := r.Run(ctx, "cat "+shQuote(conf), nil)
+	if err != nil {
+		return "", err
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("read %s, the renewal conf of the existing lineage %s: cat exited %d: %s", conf, u.Key, res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	if parseLineageConf(u.Key, res.Stdout).owned {
+		return "", nil
+	}
+	return fmt.Sprintf("the Let's Encrypt lineage %s is not berth's (%s is not a berth webroot issuance), so berth will not re-issue it for the alias group; rename or remove that lineage, or make another name the group's first", u.Key, conf), nil
+}
+
+// aliasDNSSkips maps every name of every alias group a run skips for DNS to
+// the group's key: a Let's Encrypt group of an SSL site that needs a
+// certificate (unitIssue) while aliasDNSGate refuses it — exactly the groups
+// Apply skips, so Check can preview the sweep Apply runs (deferFor). A group
+// whose state is an error is no skip: Apply fails it, and a run with a
+// failed unit sweeps nothing. The resolver is the workstation's, read-only.
+func aliasDNSSkips(ctx context.Context, rc provision.RunCtx, s *config.Server, r bssh.Runner) (map[string]string, error) {
+	skipped := map[string]string{}
+	for _, site := range s.Sites {
+		if !site.SSL {
+			continue
+		}
+		for _, u := range site.CertUnits() {
+			if !u.Alias || u.Mode != "letsencrypt" {
+				continue
+			}
+			found, valid, expired, testCert, err := unitCertStatus(ctx, r, u)
+			if err != nil {
+				return nil, err
+			}
+			if issue, _, err := unitIssue(rc, u, found, valid, expired, testCert); err != nil || !issue {
+				continue
+			}
+			if aliasDNSGate(u, s.Host).skip == "" {
+				continue
+			}
+			for _, n := range u.Names {
+				skipped[n] = u.Key
+			}
+		}
+	}
+	return skipped, nil
 }
 
 // unitFailure is one cert unit whose Apply failed, with its own error.
@@ -689,7 +869,9 @@ func mentionsName(msg, name string) bool {
 }
 
 // sweepOrphans removes the TLS artifacts of sites and alias groups no longer
-// in the config (discoverTLSOrphans).
+// in the config (discoverTLSOrphans), minus the lineages deferred for the
+// groups skipped for DNS this run (deferFor; skipped maps their names to
+// their keys), each with a warning.
 // Order: certbot deletes first (the lineage is the part that actively
 // misbehaves, and it references the webroot), then the ACME webroots, then
 // the self-signed dirs. Lineages go through certbot's own CLI only — never
@@ -697,10 +879,14 @@ func mentionsName(msg, name string) bool {
 // lineage is kept together with every webroot it references (warning +
 // unconverged mark) and the rest is still swept; --force is deliberately not
 // consulted — this is plain drift convergence like the site step's P6 sweep.
-func (tls) sweepOrphans(ctx context.Context, rc provision.RunCtx, s *config.Server, r bssh.Runner) error {
+func (tls) sweepOrphans(ctx context.Context, rc provision.RunCtx, s *config.Server, r bssh.Runner, skipped map[string]string) error {
 	orphans, err := discoverTLSOrphans(ctx, r, s)
 	if err != nil {
 		return err
+	}
+	orphans, deferred := orphans.deferFor(skipped)
+	for _, d := range deferred {
+		rc.Warnf("deletion of the orphan Let's Encrypt lineage %s is deferred until alias group %s is issued: it may still be that group's only certificate", d.name, d.key)
 	}
 	keptRefs := map[string]bool{}
 	if len(orphans.lineages) > 0 {
@@ -1122,4 +1308,100 @@ func dnsPointsAtHost(domain, host string) bool {
 		}
 	}
 	return false
+}
+
+// aliasDNSVerdict is aliasDNSGate's answer for one alias group: skip names
+// why the group is skipped this run ("" = it may be issued); notes are the
+// addresses that could not be verified against the host, warned about only
+// when the group is issued.
+type aliasDNSVerdict struct {
+	skip  string
+	notes []string
+}
+
+// aliasDNSGate is the Let's Encrypt DNS gate of an alias group, stricter
+// than the site domain's dnsPointsAtHost: when a name has an AAAA record,
+// Let's Encrypt validates over IPv6 first, so a stray record beside a
+// correct one still fails the challenge. Every name must resolve and at
+// least one of its addresses must be the host's (the rule dnsPointsAtHost
+// applies); every other address of a family the host resolves to (IPv4,
+// IPv6) must be the host's as well — one elsewhere skips the group. An
+// address of a family the host resolves to none of (an AAAA record while
+// the config names the host by its IPv4 address, say) cannot be verified:
+// the group is issued, with a note. A name equal to the host passes, as in
+// dnsPointsAtHost.
+func aliasDNSGate(u config.CertUnit, host string) aliasDNSVerdict {
+	var hostAddrs, hostFamilies map[string]bool
+	hostOK := false
+	resolveHost := func() bool {
+		if hostAddrs == nil {
+			hostAddrs, hostFamilies = map[string]bool{}, map[string]bool{}
+			addrs, err := resolveA(host)
+			hostOK = err == nil
+			for _, a := range addrs {
+				hostAddrs[canonicalAddr(a)] = true
+				if fam := addrFamily(a); fam != "" {
+					hostFamilies[fam] = true
+				}
+			}
+		}
+		return hostOK
+	}
+	var v aliasDNSVerdict
+	for _, name := range u.Names {
+		if name == host {
+			continue
+		}
+		addrs, err := resolveA(name)
+		onHost := false
+		if err == nil && resolveHost() {
+			for _, a := range addrs {
+				if hostAddrs[canonicalAddr(a)] {
+					onHost = true
+					break
+				}
+			}
+		}
+		if !onHost {
+			return aliasDNSVerdict{skip: fmt.Sprintf("%s does not resolve to %s", name, host)}
+		}
+		for _, a := range addrs {
+			if hostAddrs[canonicalAddr(a)] {
+				continue
+			}
+			fam := addrFamily(a)
+			if fam == "" || hostFamilies[fam] {
+				return aliasDNSVerdict{skip: fmt.Sprintf("%s also resolves to %s, which is not an address of %s", name, a, host)}
+			}
+			note := fmt.Sprintf("the %s address %s of %s cannot be verified: %s resolves to no %s address to compare it with", fam, a, name, host, fam)
+			if fam == "IPv6" {
+				note += ", and Let's Encrypt validates over IPv6 first"
+			}
+			v.notes = append(v.notes, note+" — make sure the record points at this host")
+		}
+	}
+	return v
+}
+
+// canonicalAddr is an address in one spelling (2001:0db8::0010 and
+// 2001:db8::10 compare equal); a value that is no IP stays as it is.
+func canonicalAddr(a string) string {
+	if ip := net.ParseIP(a); ip != nil {
+		return ip.String()
+	}
+	return a
+}
+
+// addrFamily names an address's family, IPv4 or IPv6; "" for a value that
+// is no IP (never on the host, so it skips its group).
+func addrFamily(a string) string {
+	ip := net.ParseIP(a)
+	switch {
+	case ip == nil:
+		return ""
+	case ip.To4() != nil:
+		return "IPv4"
+	default:
+		return "IPv6"
+	}
 }
