@@ -594,7 +594,7 @@ func (tls) issue(ctx context.Context, rc provision.RunCtx, s *config.Server, sit
 	} else if res.ExitCode != 0 {
 		return fmt.Errorf("certbot certonly for %s: %s", site.Domain, res.Stderr)
 	}
-	if err := swapToHTTPS(ctx, r, s, site); err != nil {
+	if err := swapToHTTPS(ctx, r, s, site, site.CertUnits()[0]); err != nil {
 		return err
 	}
 	// Ensure automatic renewal is enabled.
@@ -631,17 +631,26 @@ func (tls) issueSelfSigned(ctx context.Context, s *config.Server, site config.Si
 	} else if res.ExitCode != 0 {
 		return fmt.Errorf("chmod key for %s: %s", site.Domain, res.Stderr)
 	}
-	return swapToHTTPS(ctx, r, s, site)
+	return swapToHTTPS(ctx, r, s, site, site.CertUnits()[0])
 }
 
-// swapToHTTPS writes a site's 443 server block (shared renderer with the site
-// step so a re-run sees no drift), validates, and reloads nginx. It follows
-// the transactional reload-stamp contract for the shared nginx unit:
-// invalidate before the vhost write, mark only after the successful reload —
-// without the stamp the vhost just written would be newer than the stamp and
-// the next site.Check would schedule one spurious reload.
-func swapToHTTPS(ctx context.Context, r bssh.Runner, s *config.Server, site config.Site) error {
-	https, err := renderNginxHTTPS(s, site)
+// swapToHTTPS re-renders a site's whole vhost file after one of its cert
+// units was issued — through the site step's renderer, so a re-run sees no
+// drift — validates, and reloads nginx. The issued unit renders HTTPS without
+// a probe (its certificate was just installed), so a site without aliases
+// issues exactly the commands it always did; every other unit of the site
+// stays cert-aware. It follows the transactional reload-stamp contract for
+// the shared nginx unit: invalidate before the vhost write, mark only after
+// the successful reload — without the stamp the vhost just written would be
+// newer than the stamp and the next site.Check would schedule one spurious
+// reload.
+func swapToHTTPS(ctx context.Context, r bssh.Runner, s *config.Server, site config.Site, issued config.CertUnit) error {
+	https, err := renderSiteNginxWith(s, site, func(u config.CertUnit) (bool, error) {
+		if u.Key == issued.Key {
+			return true, nil
+		}
+		return fileExists(ctx, r, unitFullchainPath(u))
+	})
 	if err != nil {
 		return fmt.Errorf("render https config for %s: %w", site.Domain, err)
 	}

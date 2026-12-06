@@ -158,7 +158,9 @@ func TestRenderFragmentHasNoMarker(t *testing.T) {
 	}
 }
 
-// defaultServerData mirrors the catch-all's render input in the steps package.
+// defaultServerData mirrors the catch-all's render input, the steps package's
+// defaultServerData (rendered by steps.renderDefaultServer): keep the fields in
+// sync.
 type defaultServerData struct{ QUIC bool }
 
 func TestRenderNginxDefaultServerGolden(t *testing.T) {

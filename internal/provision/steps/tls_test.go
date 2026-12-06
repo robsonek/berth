@@ -1462,3 +1462,86 @@ func TestTLSApplyKeepsLineageWebrootPairWhenCertbotMissing(t *testing.T) {
 		t.Error("the self-signed dir is independent of the kept lineage/webroot pair and must still be swept")
 	}
 }
+
+// TestTLSSwapDoesNotProbeIssuedUnit: the swap knows the unit it just issued
+// has its certificate, so it never probes it — a site without aliases keeps
+// today's exact command sequence (no `test -e …/fullchain.pem` anywhere in a
+// Let's Encrypt issuance). Every OTHER unit of the site is rendered cert-aware
+// through the shared renderer, so the swapped file equals the site step's
+// re-render byte for byte.
+func TestTLSSwapDoesNotProbeIssuedUnit(t *testing.T) {
+	s := tlsServer()
+	withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+	f := bssh.NewFakeRunner()
+	stubNoTLSOrphans(f)
+	f.On("certbot certificates", bssh.Result{ExitCode: 0, Stdout: "No certificates found.\n"})
+	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
+	f.On("certbot certonly --webroot -w /var/www/berth-acme/app.example.com -d app.example.com --cert-name app.example.com --agree-tos -m 'ops@example.com' --non-interactive --server https://acme-v02.api.letsencrypt.org/directory", bssh.Result{})
+	f.On("rm -f "+shQuote("/var/lib/berth/nginx.reloaded"), bssh.Result{})
+	f.On("nginx -t", bssh.Result{})
+	f.On("systemctl reload nginx", bssh.Result{})
+	f.On(markReloadedCmd("nginx"), bssh.Result{})
+	f.On("systemctl enable --now certbot.timer", bssh.Result{})
+	f.On("dpkg -s certbot", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	f.On("cat "+shQuote(certbotDeployHookPath), bssh.Result{ExitCode: 1})
+	spy := &orderedRunner{FakeRunner: f}
+	if err := TLS().Apply(context.Background(), provision.RunCtx{}, s, spy); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	write := eventIndex(spy.events, "write:"+nginxAvailablePath("app.example.com"))
+	if write < 0 {
+		t.Fatalf("the vhost swap did not run; events %v", spy.events)
+	}
+	for _, e := range spy.events[:write] {
+		if strings.HasPrefix(e, "run:test -e ") && strings.HasSuffix(e, "/fullchain.pem'") {
+			t.Errorf("issuing the primary must not probe a certificate before the vhost write; saw %q", e)
+		}
+	}
+	w, _ := writtenFile(f, nginxAvailablePath("app.example.com"))
+	want, err := renderNginxHTTPS(s, s.Sites[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(w.Content) != string(want) {
+		t.Error("a site without aliases swaps to exactly the primary-only HTTPS render")
+	}
+
+	// With an alias group whose certificate already exists, swapping the
+	// primary probes the group (never the primary) and writes the site's
+	// cert-aware render of the whole file.
+	a := aliasSiteServer()
+	site := a.Sites[0]
+	group := site.CertUnits()[1]
+	g := bssh.NewFakeRunner()
+	g.On("test -e "+shQuote(unitFullchainPath(group)), bssh.Result{})
+	g.On("rm -f "+shQuote("/var/lib/berth/nginx.reloaded"), bssh.Result{})
+	g.On("nginx -t", bssh.Result{})
+	g.On("systemctl reload nginx", bssh.Result{})
+	g.On(markReloadedCmd("nginx"), bssh.Result{})
+	if err := swapToHTTPS(context.Background(), g, a, site, site.CertUnits()[0]); err != nil {
+		t.Fatal(err)
+	}
+	if countCalls(g, "test -e "+shQuote(certFullchainPath(site))) != 0 {
+		t.Error("the swap must not probe the unit it just issued")
+	}
+	if countCalls(g, "test -e "+shQuote(unitFullchainPath(group))) != 1 {
+		t.Errorf("the swap must probe every other unit once; calls=%v", g.Calls())
+	}
+	swapped, ok := writtenFile(g, nginxAvailablePath(site.Domain))
+	if !ok {
+		t.Fatal("swap wrote no vhost")
+	}
+	if !strings.Contains(string(swapped.Content), "ssl_certificate /etc/letsencrypt/live/shop.example.net/fullchain.pem;") {
+		t.Errorf("the swap must keep the group's HTTPS blocks in the file:\n%s", swapped.Content)
+	}
+	h := bssh.NewFakeRunner()
+	h.On("test -e "+shQuote(certFullchainPath(site)), bssh.Result{})
+	h.On("test -e "+shQuote(unitFullchainPath(group)), bssh.Result{})
+	siteRender, err := renderSiteNginx(context.Background(), h, a, site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(swapped.Content) != string(siteRender) {
+		t.Errorf("tls swap and site re-render must be byte-identical (endless drift otherwise)\nswap:\n%s\nsite:\n%s", swapped.Content, siteRender)
+	}
+}
