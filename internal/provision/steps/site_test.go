@@ -493,8 +493,14 @@ func TestSiteVhostHonorsUploadMax(t *testing.T) {
 }
 
 func TestSiteHTTPSRenderMatchesTLSSwap(t *testing.T) {
-	// site's cert-aware HTTPS render and the tls step's swap share renderNginxHTTPS,
-	// so they must be byte-identical or `site` re-runs detect endless drift.
+	// site's cert-aware render and the tls step's swap both compose the vhost
+	// through renderSiteNginxWith (they differ only in how a unit's installed
+	// certificate is learned); for a site without aliases whose certificate is
+	// installed that composition is exactly the primary's HTTPS blocks
+	// (renderNginxHTTPS). They must be byte-identical or `site` re-runs detect
+	// endless drift; the alias-block case is held by the read-only contract's
+	// maximal converged profile, whose vhost is modelled through the same
+	// composer.
 	s := siteServer()
 	s.Sites[0].SSL = true
 	withCert := bssh.NewFakeRunner()

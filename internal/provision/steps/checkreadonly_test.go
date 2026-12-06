@@ -125,6 +125,13 @@ func refusalsFor(variant string) map[string]string {
 		// carry a foreign file there too, which their Check must NOT
 		// refuse — a file berth did not write is never drift there.)
 		m["supervisor"] = "not managed by berth"
+		// site: baseline's entry holds with the same substring, from a
+		// different guard — with nginx.reject_unknown_hosts the catch-all
+		// default server's unconditional classify (site.go) runs ahead of
+		// the managed-file loop, so foreign's operator file there is what
+		// refuses. Guard order verified: the per-unit cert probes, the
+		// release probe, the program listing and the three orphan listings
+		// before it only read.
 	case "postgres":
 		// tuning is registered only for the mariadb engine (registry.go), so
 		// there is no Check to refuse — keeping the entry would be exactly

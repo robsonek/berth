@@ -349,6 +349,82 @@ func TestRecordingRunnerDerivesDeployKeyFromState(t *testing.T) {
 	}
 }
 
+// The certificate answers derive from the modelled cert material, never
+// canned: certbot lists each lineage's modelled Domains: set (the maximal
+// variant's Let's Encrypt alias group holds two names, the site's own lineage
+// defaults to its name), and the two openssl x509 reads of the self-signed
+// alias group follow its modelled names and notAfter — so a changed name
+// list or an expiring certificate flips the answer the tls step parses, and
+// a missing file answers openssl's load failure.
+func TestRecordingRunnerDerivesCertAnswersFromState(t *testing.T) {
+	ctx := context.Background()
+	s := variantServer(t, "maximal")
+	convHost := newFakeHost(t, "converged", s)
+	conv := newRecordingRunner(convHost)
+
+	res, err := conv.Run(ctx, "certbot certificates", nil)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("certbot certificates = (%+v, %v), want the modelled inventory", res, err)
+	}
+	for _, want := range []string{
+		"Certificate Name: app.example.com\n    Serial Number: 0\n    Key Type: ECDSA\n    Domains: app.example.com\n",
+		"Certificate Name: shop.example.net\n    Serial Number: 0\n    Key Type: ECDSA\n    Domains: shop.example.net www.shop.example.net\n",
+	} {
+		if !strings.Contains(res.Stdout, want) {
+			t.Errorf("certbot certificates lacks %q:\n%s", want, res.Stdout)
+		}
+	}
+	if strings.Contains(res.Stdout, "test.example.org") {
+		t.Errorf("a self-signed group is not a certbot lineage:\n%s", res.Stdout)
+	}
+
+	const fullchain = "/etc/ssl/berth/test.example.org/fullchain.pem"
+	san := fmt.Sprintf(sanProbeFmt, shQuote(fullchain))
+	checkend := "openssl x509 -checkend 2592000 -noout -in " + shQuote(fullchain)
+	res, err = conv.Run(ctx, san, nil)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("SAN probe = (%+v, %v), want the modelled extension", res, err)
+	}
+	if res.Stdout != "X509v3 Subject Alternative Name: \n    DNS:test.example.org\n" {
+		t.Errorf("SAN probe stdout = %q, want openssl's layout over the modelled name", res.Stdout)
+	}
+	if got := parseSANs(res.Stdout); !slices.Equal(got, []string{"test.example.org"}) {
+		t.Errorf("parseSANs(answer) = %q, want [test.example.org]", got)
+	}
+	if res, err = conv.Run(ctx, checkend, nil); err != nil || res.ExitCode != 0 {
+		t.Errorf("fresh-enough certificate -checkend = (%+v, %v), want exit 0", res, err)
+	}
+
+	// The answers follow the model: other names, a notAfter inside the
+	// window.
+	convHost.selfSigned[fullchain] = fakeCert{
+		names:    []string{"test.example.org", "www.test.example.org"},
+		notAfter: time.Now().Add(10 * 24 * time.Hour),
+	}
+	if res, _ = conv.Run(ctx, san, nil); !slices.Equal(parseSANs(res.Stdout), []string{"test.example.org", "www.test.example.org"}) {
+		t.Errorf("SAN probe after a name change = %q, want both modelled names", res.Stdout)
+	}
+	if res, err = conv.Run(ctx, checkend, nil); err != nil || res.ExitCode != 1 {
+		t.Errorf("expiring certificate -checkend = (%+v, %v), want exit 1", res, err)
+	}
+
+	// A file without certificate facts is a modelling gap, not a guess.
+	if _, err := conv.Run(ctx, fmt.Sprintf(sanProbeFmt, shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem")), nil); err == nil {
+		t.Error("an x509 read of a file the model holds no certificate facts for must be unanswered")
+	}
+	// A missing file answers openssl's load failure for both reads.
+	delete(convHost.files, fullchain)
+	for _, cmd := range []string{san, checkend} {
+		if res, err := conv.Run(ctx, cmd, nil); err != nil || res.ExitCode != 1 || !strings.Contains(res.Stderr, "Could not open file") {
+			t.Errorf("%s on a missing file = (%+v, %v), want openssl's load failure", cmd, res, err)
+		}
+	}
+	// Only the exact production argv is answered.
+	if _, err := conv.Run(ctx, "openssl x509 -noout -in "+shQuote(fullchain)+" -ext subjectAltName", nil); err == nil {
+		t.Error("a respelled x509 read must be unanswered")
+	}
+}
+
 // The postgres scalar answers must derive from modelled state exactly like
 // the mariadb ones: the database set, the daemon and the package each flip
 // the verdict, so a canned "1" can never mask the branch a profile means to
@@ -789,6 +865,11 @@ func (r *recordingRunner) answer(cmd string, stdin []byte) (bssh.Result, bool) {
 		return r.answerNoSymlinkWalk(fixtureDeployTreeTail), true
 	case cmd == noSymlinkWalkCmd(fixtureACMEWebroot):
 		return r.answerNoSymlinkWalk(fixtureACMEWebroot), true
+	// The alias groups' webroots (the maximal variant), one walk per group.
+	case cmd == noSymlinkWalkCmd(fixtureLEAliasWebroot):
+		return r.answerNoSymlinkWalk(fixtureLEAliasWebroot), true
+	case cmd == noSymlinkWalkCmd(fixtureSelfSignedAliasWebroot):
+		return r.answerNoSymlinkWalk(fixtureSelfSignedAliasWebroot), true
 
 	// assertOwnSSHDir PARSES '%U %F' when the entry exists and reads exit 92
 	// as its own "absent" signal.
@@ -1062,6 +1143,39 @@ func (r *recordingRunner) answer(cmd string, stdin []byte) (bssh.Result, bool) {
 	case cmd == "certbot certificates":
 		return r.answerCertbotCertificates(), true
 
+	// certStatus' self-signed validity read (tls.go) reads ONLY the exit
+	// code: 0 while the modelled notAfter lies beyond now + <seconds>
+	// ("Certificate will not expire"), 1 inside that window ("Certificate
+	// will expire"). Recognized by reconstruction, so only the exact
+	// production argv is answered.
+	case len(f) == 7 && f[0] == "openssl" && f[1] == "x509" && f[2] == "-checkend" && allDigits(f[3]) &&
+		cmd == "openssl x509 -checkend "+f[3]+" -noout -in "+shQuote(unq(f[6])):
+		secs, err := strconv.ParseInt(f[3], 10, 64)
+		if err != nil {
+			return bssh.Result{}, false
+		}
+		return r.answerX509(unq(f[6]), func(c fakeCert) bssh.Result {
+			if time.Until(c.notAfter) > time.Duration(secs)*time.Second {
+				return bssh.Result{Stdout: "Certificate will not expire\n"}
+			}
+			return bssh.Result{ExitCode: 1, Stdout: "Certificate will expire\n"}
+		})
+
+	// unitCertStatus' subjectAltName read (sanProbeFmt, tls.go) PARSES the
+	// extension block, so the answer is openssl's real layout — the header
+	// (with its trailing space), then one indented line of comma-separated
+	// DNS: entries — over the modelled certificate's names, never canned.
+	// Recognized by reconstruction like the window read above.
+	case len(f) == 7 && f[0] == "openssl" &&
+		cmd == "openssl x509 -noout -ext subjectAltName -in "+shQuote(unq(f[6])):
+		return r.answerX509(unq(f[6]), func(c fakeCert) bssh.Result {
+			dns := make([]string, len(c.names))
+			for i, n := range c.names {
+				dns[i] = "DNS:" + n
+			}
+			return bssh.Result{Stdout: "X509v3 Subject Alternative Name: \n    " + strings.Join(dns, ", ") + "\n"}
+		})
+
 	// site.Check's enabled-symlink probe reads ONLY the exit code of the
 	// [ … -ef … ] inode comparison. Recognized by reconstruction; evaluated
 	// by resolving both sides through the modelled symlinks.
@@ -1132,6 +1246,10 @@ const (
 	fixtureDeployTreeTail  = "/var/www/app.example.com/shared/tmp"
 	fixtureACMEWebroot     = "/var/www/berth-acme/app.example.com"
 	fixtureACMEWebrootBase = "/var/www/berth-acme"
+	// The maximal variant's two alias groups' webroots, each keyed by the
+	// group's first name: the Let's Encrypt group and the self-signed one.
+	fixtureLEAliasWebroot         = "/var/www/berth-acme/shop.example.net"
+	fixtureSelfSignedAliasWebroot = "/var/www/berth-acme/test.example.org"
 
 	// Wave 3: the paths and identities the valkey/tuning/database probes are
 	// keyed on, plus the two secret VALUES the fixture treats as already
@@ -1505,43 +1623,65 @@ func (r *recordingRunner) answerFindChildren(dir, kind string, match func(string
 	return bssh.Result{Stdout: strings.Join(out, "\n") + "\n"}
 }
 
-// answerCertbotCertificates emits the block layout parseCertStatus consumes,
-// one block per modelled lineage (a /etc/letsencrypt/live/<domain>/
-// fullchain.pem), with the modelled expiry. The host without the package
-// answers exit 127; a certbot with no lineages prints its no-certs notice at
-// exit 0. None of the modelled lineages is a staging cert, so no TEST_CERT
+// answerCertbotCertificates emits the block layout parseCertStatus and
+// parseLineageStatus consume, one block per modelled lineage (a
+// /etc/letsencrypt/live/<name>/fullchain.pem), with the modelled expiry and
+// the lineage's modelled Domains: set — space-separated, as certbot prints
+// it; [name] when none is modelled. The host without the package answers
+// exit 127; a certbot with no lineages prints its no-certs notice at exit 0.
+// None of the modelled lineages is a staging cert, so no TEST_CERT
 // annotation appears (the fixture provisions against production).
 func (r *recordingRunner) answerCertbotCertificates() bssh.Result {
 	if _, ok := r.h.packages["certbot"]; !ok {
 		return bssh.Result{ExitCode: 127, Stderr: "sh: 1: certbot: not found"}
 	}
-	var domains []string
+	var lineages []string
 	for p := range r.h.files {
 		rest, ok := strings.CutPrefix(p, "/etc/letsencrypt/live/")
 		if !ok {
 			continue
 		}
-		if dom, ok := strings.CutSuffix(rest, "/fullchain.pem"); ok && !strings.Contains(dom, "/") {
-			domains = append(domains, dom)
+		if name, ok := strings.CutSuffix(rest, "/fullchain.pem"); ok && !strings.Contains(name, "/") {
+			lineages = append(lineages, name)
 		}
 	}
-	if len(domains) == 0 {
+	if len(lineages) == 0 {
 		return bssh.Result{Stdout: "No certificates found.\n"}
 	}
-	slices.Sort(domains)
+	slices.Sort(lineages)
 	var b strings.Builder
 	b.WriteString("Found the following certs:\n")
 	days := int(time.Until(r.h.certExpiry).Hours() / 24)
-	for _, d := range domains {
+	for _, d := range lineages {
+		names, ok := r.h.lineageDomains[d]
+		if !ok {
+			names = []string{d}
+		}
 		fmt.Fprintf(&b, "  Certificate Name: %s\n", d)
 		fmt.Fprintf(&b, "    Serial Number: 0\n    Key Type: ECDSA\n")
-		fmt.Fprintf(&b, "    Domains: %s\n", d)
+		fmt.Fprintf(&b, "    Domains: %s\n", strings.Join(names, " "))
 		fmt.Fprintf(&b, "    Expiry Date: %s (VALID: %d days)\n",
 			r.h.certExpiry.Format("2006-01-02 15:04:05-07:00"), days)
 		fmt.Fprintf(&b, "    Certificate Path: /etc/letsencrypt/live/%s/fullchain.pem\n", d)
 		fmt.Fprintf(&b, "    Private Key Path: /etc/letsencrypt/live/%s/privkey.pem\n", d)
 	}
 	return bssh.Result{Stdout: b.String()}
+}
+
+// answerX509 resolves one openssl x509 read over the model: a path that does
+// not exist answers openssl's load failure (exit 1); a modelled self-signed
+// certificate answers what read prints for it. A file the model holds
+// WITHOUT certificate facts stays unanswered — a modelling gap the contract
+// reports, never a guessed certificate.
+func (r *recordingRunner) answerX509(path string, read func(fakeCert) bssh.Result) (bssh.Result, bool) {
+	if _, exists := r.h.files[path]; !exists {
+		return bssh.Result{ExitCode: 1, Stderr: "Could not open file or uri for loading certificate from " + path + "\n"}, true
+	}
+	cert, ok := r.h.selfSigned[path]
+	if !ok {
+		return bssh.Result{}, false
+	}
+	return read(cert), true
 }
 
 // answerSameFile evaluates the [ … -ef … ] inode comparison: both paths must

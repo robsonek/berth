@@ -114,6 +114,59 @@ func TestConvergedProfileUsesRenderedBytes(t *testing.T) {
 	}
 }
 
+// TestMaximalModelsAliasGroupsAndCatchAll pins what the maximal variant's
+// alias groups and catch-all bring to the model, so the converged verdict
+// TestConvergedIsGenuinelySatisfied requires there means what it should:
+// every cert unit's HTTPS blocks are in the modelled vhost (were any unit's
+// material missing, site and the model would agree on an HTTP block and the
+// byte-identical re-render across alias HTTPS blocks would go unproven), the
+// catch-all IS the site step's render, and the Let's Encrypt group's renewal
+// conf reads as a berth-owned lineage mapping both names to the group's
+// webroot. fresh models none of it.
+func TestMaximalModelsAliasGroupsAndCatchAll(t *testing.T) {
+	s := variantServer(t, "maximal")
+	conv := newFakeHost(t, "converged", s)
+	vhost := conv.files[nginxAvailablePath(s.Sites[0].Domain)].content
+	for _, want := range []string{
+		"server_name shop.example.net www.shop.example.net;",
+		"ssl_certificate /etc/letsencrypt/live/app.example.com/fullchain.pem;",
+		"ssl_certificate /etc/letsencrypt/live/shop.example.net/fullchain.pem;",
+		"ssl_certificate /etc/ssl/berth/test.example.org/fullchain.pem;",
+	} {
+		if !strings.Contains(vhost, want) {
+			t.Errorf("converged vhost lacks %q — some cert unit is not modelled with its HTTPS blocks", want)
+		}
+	}
+	ds, err := renderDefaultServer(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := conv.files[nginxDefaultServerPath].content; got != string(ds) {
+		t.Errorf("converged catch-all is not the rendered output:\n got %q\nwant %q", got, ds)
+	}
+	pc := parseRenewalConf(conv.files[letsencryptRenewalDir+"/shop.example.net.conf"].content)
+	if !pc.owned || !slices.Equal(pc.domains, []string{"shop.example.net", "www.shop.example.net"}) ||
+		!slices.Equal(pc.refs, []string{"shop.example.net"}) {
+		t.Errorf("the alias group's renewal conf = %+v, want an owned lineage mapping both names to its one webroot", pc)
+	}
+
+	fresh := newFakeHost(t, "fresh", s)
+	for _, p := range []string{
+		nginxDefaultServerPath,
+		"/etc/letsencrypt/live/shop.example.net/fullchain.pem",
+		"/etc/ssl/berth/test.example.org/fullchain.pem",
+		fixtureLEAliasWebroot,
+		fixtureSelfSignedAliasWebroot,
+	} {
+		if _, ok := fresh.files[p]; ok {
+			t.Errorf("fresh models %s — nothing berth-touched may exist there", p)
+		}
+	}
+	if len(fresh.lineageDomains) != 0 || len(fresh.selfSigned) != 0 {
+		t.Error("fresh models certificate facts — it has no certificate")
+	}
+}
+
 // TestUnknownProfilePanics: a typo must be loud, not a silently empty host that
 // makes every Check report "absent" and the contract look green.
 func TestUnknownProfilePanics(t *testing.T) {
@@ -199,6 +252,22 @@ type fakeHost struct {
 	// because tls.Check compares it against time.Now() (certRenewWindow) —
 	// a pinned date would rot into "needs renewal" as real time passed.
 	certExpiry time.Time
+	// lineageDomains backs the Domains: line of each `certbot certificates`
+	// block, keyed by lineage (cert) name. A lineage without an entry lists
+	// just its own name — what berth's single-name issuance produces.
+	lineageDomains map[string][]string
+	// selfSigned backs the two openssl x509 reads of a self-signed
+	// certificate (the -checkend window and the subjectAltName probe),
+	// keyed by its fullchain path.
+	selfSigned map[string]fakeCert
+}
+
+// fakeCert is what openssl reads out of one modelled self-signed
+// certificate: its DNS subjectAltName entries and its notAfter (relative to
+// the wall clock, like certExpiry, because -checkend compares against now).
+type fakeCert struct {
+	names    []string
+	notAfter time.Time
 }
 
 // unit resolves a systemd unit name against the model, accepting the
@@ -372,6 +441,20 @@ func variantServer(t *testing.T, variant string) *config.Server {
 			{Name: "zabbix", Port: 10050, Proto: "tcp", From: "203.0.113.10"},
 			{Name: "node-exporter", Port: 9100},
 		}}
+		// nginx.reject_unknown_hosts takes site.Check through the catch-all's
+		// unconditional drift classify and adds it to the nginx reload-stamp
+		// window; two alias groups take every cert-unit loop past the
+		// primary: a Let's Encrypt group of two names (tls reads its
+		// lineage's Domains: set, the orphan sweep keeps its lineage by the
+		// group key) and a self-signed group (tls's -checkend probe and the
+		// read-only subjectAltName probe). Both groups get their own vhost
+		// blocks (site's byte-identical re-render across alias blocks) and
+		// ACME webroots (appdirs' per-unit stat and symlink walk).
+		srv.Nginx.RejectUnknownHosts = true
+		srv.Sites[0].Aliases = []config.SiteAlias{
+			{Names: []string{"shop.example.net", "www.shop.example.net"}},
+			{Names: []string{"test.example.org"}, SSLMode: "selfsigned"},
+		}
 	case "postgres":
 		srv.ID = "contract-postgres"
 		// The engine variant: postgres source debian (a valid pairing per
@@ -488,8 +571,12 @@ func newFakeHost(t *testing.T, profile string, s *config.Server) *fakeHost {
 		users:     map[string]bool{},
 		databases: map[string]bool{},
 		dbGrants:  map[string]bool{},
-		timezone:  "Etc/UTC",
-		hostname:  "box-1",
+		// Cert material exists only on provisioned profiles
+		// (modelCertUnit); fresh keeps both maps empty.
+		lineageDomains: map[string][]string{},
+		selfSigned:     map[string]fakeCert{},
+		timezone:       "Etc/UTC",
+		hostname:       "box-1",
 		// The RUNNING kernel values checkSysctl reads back, at their Debian 13
 		// stock: they exist on every host, fresh included. somaxconn's stock
 		// EQUALS berth's target (the kernel default is 4096 since 5.4) — kept
@@ -864,7 +951,9 @@ func populateManagedFiles(h *fakeHost, s *config.Server, profile string) {
 	h.files[currentReleasePath(site)] = fakeFile{owner: owner, group: owner, uid: uid, gid: uid,
 		mode: "777", kind: "symbolic link", mtimeUnix: 1500000000,
 		linkTarget: site.DeployPath + "/releases/1"}
-	for _, d := range []string{"/var/www", acmeWebrootBase, acmeWebroot(site.Domain)} {
+	// One webroot per cert unit (siteACMEWebroots: the primary's, then one
+	// per alias group, whatever the group's mode — appdirs creates them all).
+	for _, d := range append([]string{"/var/www", acmeWebrootBase}, siteACMEWebroots(site)...) {
 		h.files[d] = fakeFile{owner: "root", group: "root", uid: 0, gid: 0,
 			mode: "755", kind: "directory", mtimeUnix: 1500000000}
 	}
@@ -1185,26 +1274,54 @@ func populateManagedFiles(h *fakeHost, s *config.Server, profile string) {
 	// honestly renders the HTTP-only ACME vhost and stops at "no valid
 	// certificate". The renewal conf is certbot's own file (third-party
 	// state like /etc/os-release, hand-modelled from the real 2.x format,
-	// never marker-managed); the fullchain is modelled as a regular file —
-	// only its existence is ever probed.
-	h.files[certFullchainPath(site)] = fakeFile{owner: "root", group: "root",
-		mode: "644", kind: "regular file", mtimeUnix: 1500000000}
+	// never marker-managed); the Let's Encrypt fullchain is modelled as a
+	// regular file — only its existence is ever probed.
+	//
+	// The same holds per cert unit (config.CertUnits: the site's own domain,
+	// then each alias group — the maximal variant declares one of each
+	// mode): a Let's Encrypt unit is a lineage named by its key whose
+	// Domains: set is exactly the unit's names (lineageDomains), a
+	// self-signed unit is the material issueSelfSigned leaves under
+	// /etc/ssl/berth/<key> — the directory install -d creates, the
+	// fullchain the two x509 reads open (selfSigned: its DNS SANs and
+	// notAfter) and the 0600 private key nothing in a Check reads.
 	h.files[letsencryptRenewalDir] = fakeFile{owner: "root", group: "root",
 		mode: "700", kind: "directory", mtimeUnix: 1500000000}
-	h.files[letsencryptRenewalDir+"/"+site.Domain+".conf"] = fakeFile{
-		content: fixtureRenewalConf(site.Domain),
-		owner:   "root", group: "root", mode: "644", kind: "regular file",
-		mtimeUnix: 1500000000}
+	if site.SSL {
+		for _, u := range site.CertUnits() {
+			h.modelCertUnit(u)
+		}
+	}
 
 	// The site step's per-site artifacts, from the exact renderers its Check
-	// compares against. The vhost is the HTTPS block (cert present, see
-	// above) — renderNginxHTTPS is the SAME function the cert-aware
-	// renderSiteNginx resolves to and the tls swap calls.
-	vhost, err := renderNginxHTTPS(s, site)
+	// compares against. The vhost goes through renderSiteNginxWith — the one
+	// composer site.Check (renderSiteNginx) and the tls swap (swapToHTTPS)
+	// both render through, differing only in how they learn a unit's
+	// certificate is installed — with that answer read from the cert
+	// material modelled above, exactly what site.Check's test -e probes
+	// see. Every provisioned profile models every unit's material, so each
+	// unit renders its HTTPS blocks: the byte-identical site↔tls re-render
+	// invariant is held across alias blocks too.
+	vhost, err := renderSiteNginxWith(s, site, func(u config.CertUnit) (bool, error) {
+		_, ok := h.files[unitFullchainPath(u)]
+		return ok, nil
+	})
 	if err != nil {
-		panic("render nginx_https.conf.tmpl: " + err.Error())
+		panic("render the fixture vhost: " + err.Error())
 	}
 	h.putManaged(nginxAvailablePath(site.Domain), vhost, profile)
+	// The catch-all default server (nginx.reject_unknown_hosts, the maximal
+	// variant), rendered by the site step's own renderer and held in the
+	// usual four content states: foreign walks site.Check's unconditional
+	// refusal, drifted its drift classify. fresh models none — it returned
+	// before populateManagedFiles.
+	if s.Nginx.RejectUnknownHosts {
+		ds, err := renderDefaultServer(s)
+		if err != nil {
+			panic("render nginx_default_server.conf.tmpl: " + err.Error())
+		}
+		h.putManaged(nginxDefaultServerPath, ds, profile)
+	}
 	pool, err := renderFPMPool(s, site)
 	if err != nil {
 		panic("render fpm_pool.conf.tmpl: " + err.Error())
@@ -1389,17 +1506,23 @@ func fixtureManifest(v string) string {
 // on a real host — certbot's file, not berth's, so it is hand-modelled from
 // the live 2.x format (the third-party-state precedent of /etc/os-release).
 // The fields tls's parseRenewalConf consumes are exactly the ones berth's
-// issuance produces: authenticator = webroot and the domain's berth webroot
-// in webroot_path and [[webroot_map]].
-func fixtureRenewalConf(domain string) string {
-	webroot := acmeWebroot(domain)
+// issuance produces (certbotIssueCmd: one -w, one -d per name, --cert-name
+// <key>): authenticator = webroot, the key's berth webroot in webroot_path,
+// and one [[webroot_map]] line per name, every one mapped to that webroot.
+// A site's own lineage is the one-name case (key = the domain).
+func fixtureRenewalConf(key string, names []string) string {
+	webroot := acmeWebroot(key)
+	var webrootMap strings.Builder
+	for _, n := range names {
+		webrootMap.WriteString(n + " = " + webroot + "\n")
+	}
 	return "# renew_before_expiry = 30 days\n" +
 		"version = 2.11.0\n" +
-		"archive_dir = /etc/letsencrypt/archive/" + domain + "\n" +
-		"cert = /etc/letsencrypt/live/" + domain + "/cert.pem\n" +
-		"privkey = /etc/letsencrypt/live/" + domain + "/privkey.pem\n" +
-		"chain = /etc/letsencrypt/live/" + domain + "/chain.pem\n" +
-		"fullchain = /etc/letsencrypt/live/" + domain + "/fullchain.pem\n" +
+		"archive_dir = /etc/letsencrypt/archive/" + key + "\n" +
+		"cert = /etc/letsencrypt/live/" + key + "/cert.pem\n" +
+		"privkey = /etc/letsencrypt/live/" + key + "/privkey.pem\n" +
+		"chain = /etc/letsencrypt/live/" + key + "/chain.pem\n" +
+		"fullchain = /etc/letsencrypt/live/" + key + "/fullchain.pem\n" +
 		"\n" +
 		"# Options used in the renewal process\n" +
 		"[renewalparams]\n" +
@@ -1409,7 +1532,40 @@ func fixtureRenewalConf(domain string) string {
 		"server = https://acme-v02.api.letsencrypt.org/directory\n" +
 		"key_type = ecdsa\n" +
 		"[[webroot_map]]\n" +
-		domain + " = " + webroot + "\n"
+		webrootMap.String()
+}
+
+// modelCertUnit lays down one cert unit's material as the tls step leaves
+// it (see the cert-modelling note in populateManagedFiles). Let's Encrypt:
+// the live fullchain, the renewal conf and the lineage's Domains: set.
+// Self-signed: the cert dir (and its base) as issueSelfSigned's
+// `install -d -m 0755` creates them, the fullchain, the 0600 key, and the
+// two facts the x509 reads print — the unit's names as DNS SANs (CN = key,
+// one SAN per name) and a notAfter about a year into berth's 825-day
+// validity, far outside the renew window.
+func (h *fakeHost) modelCertUnit(u config.CertUnit) {
+	if u.Mode == "selfsigned" {
+		for _, d := range []string{selfSignedCertBase, config.UnitCertDir(u)} {
+			h.files[d] = fakeFile{owner: "root", group: "root", uid: 0, gid: 0,
+				mode: "755", kind: "directory", mtimeUnix: 1500000000}
+		}
+		h.files[unitFullchainPath(u)] = fakeFile{owner: "root", group: "root",
+			mode: "644", kind: "regular file", mtimeUnix: 1500000000}
+		h.files[unitKeyPath(u)] = fakeFile{owner: "root", group: "root",
+			mode: "600", kind: "regular file", mtimeUnix: 1500000000}
+		h.selfSigned[unitFullchainPath(u)] = fakeCert{
+			names:    slices.Clone(u.Names),
+			notAfter: time.Now().Add(460 * 24 * time.Hour),
+		}
+		return
+	}
+	h.files[unitFullchainPath(u)] = fakeFile{owner: "root", group: "root",
+		mode: "644", kind: "regular file", mtimeUnix: 1500000000}
+	h.files[letsencryptRenewalDir+"/"+u.Key+".conf"] = fakeFile{
+		content: fixtureRenewalConf(u.Key, u.Names),
+		owner:   "root", group: "root", mode: "644", kind: "regular file",
+		mtimeUnix: 1500000000}
+	h.lineageDomains[u.Key] = slices.Clone(u.Names)
 }
 
 // fixtureSharedEnvBody is the modelled site's shared/.env as a successful
