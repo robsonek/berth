@@ -137,6 +137,22 @@ func CollectHost(ctx context.Context, cfgPath string, s *config.Server, r bssh.R
 		if b, ok := backups[site.Domain]; ok {
 			st.Backup = b
 		}
+		// Alias groups follow the same seed-then-overlay rule: names and
+		// mode from the config (mode empty on a non-SSL site, like the
+		// site's own), then whatever the probe found under the group key.
+		for _, u := range site.CertUnits() {
+			if !u.Alias {
+				continue
+			}
+			as := AliasStatus{Names: u.Names}
+			if site.SSL {
+				as.Cert.Mode = u.Mode
+			}
+			if c, ok := certs[u.Key]; ok {
+				as.Cert = c
+			}
+			st.Aliases = append(st.Aliases, as)
+		}
 		h.Sites = append(h.Sites, st)
 	}
 	if offsite && s.OffsiteEnabled() {

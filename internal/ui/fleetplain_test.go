@@ -420,3 +420,34 @@ func TestFleetTableShowsDriftWarnings(t *testing.T) {
 		t.Errorf("warnings must not change the drift verdict:\n%s", out)
 	}
 }
+
+// An alias group's certificate is a certificate like any other: a missing one
+// is counted as MISSING, and the soonest expiry across the site and its
+// groups is the minimum. A non-SSL site's groups (empty mode) declare no TLS.
+func TestCertCellCountsAliasGroups(t *testing.T) {
+	soon := 5
+	missing := hostFixture()
+	missing.Sites[0].Aliases = []status.AliasStatus{
+		{Names: []string{"shop.example.net"}, Cert: status.CertStatus{Mode: "letsencrypt"}},
+	}
+	sooner := hostFixture()
+	sooner.Sites[0].Aliases = []status.AliasStatus{
+		{Names: []string{"shop.example.net"}, Cert: status.CertStatus{Mode: "letsencrypt", Present: true, DaysLeft: &soon}},
+	}
+	noTLS := hostFixture()
+	noTLS.Sites[0].Cert = status.CertStatus{}
+	noTLS.Sites[0].Aliases = []status.AliasStatus{{Names: []string{"shop.example.net"}}}
+
+	for name, tc := range map[string]struct {
+		h    status.HostStatus
+		want string
+	}{
+		"missing group": {missing, "min 61d, 1 MISSING"},
+		"sooner group":  {sooner, "min 5d !!"},
+		"no tls group":  {noTLS, "no TLS"},
+	} {
+		if got := certCell(tc.h); got != tc.want {
+			t.Errorf("%s: certCell = %q, want %q", name, got, tc.want)
+		}
+	}
+}

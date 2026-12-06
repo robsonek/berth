@@ -122,3 +122,84 @@ func TestProbeCertsFailsOnNonZeroExit(t *testing.T) {
 		t.Errorf("error %q does not surface the host's stderr", err)
 	}
 }
+
+// An alias group's certificate rides the SAME round trip as the site's own,
+// right after it, and is keyed by the group key; the site's own certificate
+// keeps its domain key, so every existing lookup holds.
+func TestProbeCertsIncludesAliasGroups(t *testing.T) {
+	s := &config.Server{
+		ID: "t", Host: "h",
+		PHP: config.PHP{Version: "8.4"}, Database: config.Database{Engine: "mariadb"},
+		Sites: []config.Site{{
+			Domain: "app.example.com", SSL: true,
+			Aliases: []config.SiteAlias{{Names: []string{"shop.example.net", "www.shop.example.net"}}},
+		}},
+	}
+	cmd := certsCmd([]string{
+		"/etc/letsencrypt/live/app.example.com/fullchain.pem",
+		"/etc/letsencrypt/live/shop.example.net/fullchain.pem",
+	})
+	f := bssh.NewFakeRunner().On(cmd, bssh.Result{Stdout: "" +
+		"/etc/letsencrypt/live/app.example.com/fullchain.pem\tnotAfter=Sep 28 07:31:00 2026 GMT\n" +
+		"/etc/letsencrypt/live/shop.example.net/fullchain.pem\tnotAfter=Aug  8 07:31:00 2026 GMT\n"})
+
+	got, err := probeCerts(context.Background(), f, s, time.Date(2026, 7, 29, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("probeCerts: %v", err)
+	}
+	if n := len(f.Calls()); n != 1 {
+		t.Errorf("probeCerts issued %d commands, want one round trip", n)
+	}
+	if app := got["app.example.com"]; !app.Present || app.DaysLeft == nil || *app.DaysLeft != 61 {
+		t.Errorf("site cert = %+v, want present with 61 days left", app)
+	}
+	shop, ok := got["shop.example.net"]
+	if !ok {
+		t.Fatalf("certs = %v, want the alias group keyed by its first name", got)
+	}
+	if !shop.Present || shop.Mode != "letsencrypt" || shop.DaysLeft == nil || *shop.DaysLeft != 10 {
+		t.Errorf("alias cert = %+v, want present letsencrypt with 10 days left", shop)
+	}
+	if len(got) != 2 {
+		t.Errorf("certs = %v, want exactly the site and its group", got)
+	}
+}
+
+// A group's own ssl_mode picks its directory, and a non-SSL site's groups are
+// plain HTTP like the site: never probed.
+func TestProbeCertsAliasGroupModeAndNonSSLSites(t *testing.T) {
+	s := &config.Server{
+		ID: "t", Host: "h",
+		PHP: config.PHP{Version: "8.4"}, Database: config.Database{Engine: "mariadb"},
+		Sites: []config.Site{
+			{
+				Domain: "app.example.com", SSL: true,
+				Aliases: []config.SiteAlias{{Names: []string{"preview.example.net"}, SSLMode: "selfsigned"}},
+			},
+			{
+				Domain:  "plain.example.com",
+				Aliases: []config.SiteAlias{{Names: []string{"plain.example.net"}}},
+			},
+		},
+	}
+	cmd := certsCmd([]string{
+		"/etc/letsencrypt/live/app.example.com/fullchain.pem",
+		"/etc/ssl/berth/preview.example.net/fullchain.pem",
+	})
+	f := bssh.NewFakeRunner().On(cmd, bssh.Result{Stdout: "" +
+		"/etc/letsencrypt/live/app.example.com/fullchain.pem\t\n" +
+		"/etc/ssl/berth/preview.example.net/fullchain.pem\tnotAfter=Sep 28 07:31:00 2026 GMT\n"})
+
+	got, err := probeCerts(context.Background(), f, s, time.Date(2026, 7, 29, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("probeCerts: %v", err)
+	}
+	if p := got["preview.example.net"]; !p.Present || p.Mode != "selfsigned" {
+		t.Errorf("selfsigned group cert = %+v, want present selfsigned", p)
+	}
+	for _, k := range []string{"plain.example.com", "plain.example.net"} {
+		if _, ok := got[k]; ok {
+			t.Errorf("%s belongs to a non-SSL site and must not be probed", k)
+		}
+	}
+}
