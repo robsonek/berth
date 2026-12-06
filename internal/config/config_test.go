@@ -256,7 +256,7 @@ func TestServerYAMLOmitsEmptyOptionalFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := string(b)
-	for _, absent := range []string{"fingerprint:", "ssl_mode:", "ssl_email:", "repository:", "repository_key:", "workers:", "upstream_updates:", "firewall:"} {
+	for _, absent := range []string{"fingerprint:", "ssl_mode:", "ssl_email:", "repository:", "repository_key:", "workers:", "upstream_updates:", "firewall:", "aliases:", "reject_unknown_hosts:"} {
 		if strings.Contains(out, absent) {
 			t.Errorf("expected %q to be omitted, got:\n%s", absent, out)
 		}
@@ -547,6 +547,31 @@ func TestDerivationsAreFrozen(t *testing.T) {
 	if got := CertDir(Site{Domain: "app.example.com", SSLMode: "selfsigned"}); got != "/etc/ssl/berth/app.example.com" {
 		t.Fatalf("CertDir selfsigned derivation changed: %s", got)
 	}
+	// An alias group is keyed by its FIRST name: the key names its certbot
+	// lineage, ACME webroot and self-signed dir, which later binaries read
+	// back in the orphan sweep.
+	if got := (SiteAlias{Names: []string{"shop.example.net", "www.shop.example.net"}}).Key(); got != "shop.example.net" {
+		t.Fatalf("SiteAlias.Key derivation changed: %s", got)
+	}
+	u := Site{Domain: "app.example.com", Aliases: []SiteAlias{{Names: []string{"shop.example.net", "www.shop.example.net"}}}}.CertUnits()
+	if len(u) != 2 {
+		t.Fatalf("CertUnits = %+v, want the primary and one alias group", u)
+	}
+	if u[0].Key != "app.example.com" || u[0].Alias || u[0].Mode != "letsencrypt" || len(u[0].Names) != 1 || u[0].Names[0] != "app.example.com" {
+		t.Fatalf("CertUnits primary derivation changed: %+v", u[0])
+	}
+	if u[1].Key != "shop.example.net" || !u[1].Alias || u[1].Mode != "letsencrypt" || len(u[1].Names) != 2 || u[1].Names[1] != "www.shop.example.net" {
+		t.Fatalf("CertUnits alias derivation changed: %+v", u[1])
+	}
+	if got := UnitCertDir(u[1]); got != "/etc/letsencrypt/live/shop.example.net" {
+		t.Fatalf("UnitCertDir letsencrypt derivation changed: %s", got)
+	}
+	if got := UnitCertDir(CertUnit{Key: "shop.example.net", Mode: "selfsigned"}); got != "/etc/ssl/berth/shop.example.net" {
+		t.Fatalf("UnitCertDir selfsigned derivation changed: %s", got)
+	}
+	if MaxAliasNameLen != 46 || MaxAliasNames != 100 {
+		t.Fatalf("alias bounds changed: name %d, names %d", MaxAliasNameLen, MaxAliasNames)
+	}
 	if OffsiteEnvPath != "/etc/berth/offsite.env" {
 		t.Fatalf("OffsiteEnvPath changed: %s", OffsiteEnvPath)
 	}
@@ -555,6 +580,51 @@ func TestDerivationsAreFrozen(t *testing.T) {
 	}
 	if OffsiteKnownHostsPath != "/root/.ssh/berth_offsite_known_hosts" {
 		t.Fatalf("OffsiteKnownHostsPath changed: %s", OffsiteKnownHostsPath)
+	}
+}
+
+// TestCertUnitsInheritSiteMode: a group without ssl_mode takes the site's
+// mode; an explicit ssl_mode wins. A site without aliases has exactly its
+// primary unit, so every caller iterating units sees today's single cert.
+func TestCertUnitsInheritSiteMode(t *testing.T) {
+	site := Site{Domain: "app.example.com", SSLMode: "selfsigned", Aliases: []SiteAlias{
+		{Names: []string{"shop.example.net"}},
+		{Names: []string{"store.example.org"}, SSLMode: "letsencrypt"},
+	}}
+	u := site.CertUnits()
+	if len(u) != 3 {
+		t.Fatalf("CertUnits = %+v, want 3 units", u)
+	}
+	if u[0].Mode != "selfsigned" {
+		t.Errorf("primary mode = %q, want selfsigned", u[0].Mode)
+	}
+	if u[1].Key != "shop.example.net" || u[1].Mode != "selfsigned" {
+		t.Errorf("group without ssl_mode = %+v, want the site's selfsigned", u[1])
+	}
+	if u[2].Key != "store.example.org" || u[2].Mode != "letsencrypt" {
+		t.Errorf("group with ssl_mode letsencrypt = %+v, want letsencrypt", u[2])
+	}
+	if got := (Site{Domain: "app.example.com"}).CertUnits(); len(got) != 1 || got[0].Key != "app.example.com" || got[0].Alias {
+		t.Errorf("site without aliases: CertUnits = %+v, want only the primary", got)
+	}
+}
+
+// TestAnyLetsEncryptCountsAliasGroups: a Let's Encrypt alias group on a
+// selfsigned SSL site needs certbot too; a non-SSL site needs none.
+func TestAnyLetsEncryptCountsAliasGroups(t *testing.T) {
+	s := &Server{Sites: []Site{{Domain: "app.example.com", SSL: true, SSLMode: "selfsigned",
+		Aliases: []SiteAlias{{Names: []string{"shop.example.net"}, SSLMode: "letsencrypt"}}}}}
+	if !AnyLetsEncrypt(s) {
+		t.Error("selfsigned site with a letsencrypt group: AnyLetsEncrypt = false, want true")
+	}
+	s.Sites[0].SSL = false
+	if AnyLetsEncrypt(s) {
+		t.Error("ssl: false site: AnyLetsEncrypt = true, want false")
+	}
+	s.Sites[0].SSL = true
+	s.Sites[0].Aliases[0].SSLMode = ""
+	if AnyLetsEncrypt(s) {
+		t.Error("selfsigned site with an inheriting group: AnyLetsEncrypt = true, want false")
 	}
 }
 

@@ -371,6 +371,7 @@ func (s *Server) Validate() error {
 	}
 	seenDomain, seenUser, seenDBName, seenDBUser, seenPath := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	seenProgram := map[string]bool{}
+	aliasOwner := map[string]string{} // alias name -> the group that claimed it, for error messages
 	type sitePath struct{ domain, path string }
 	var seenSitePaths []sitePath
 	dup := func(seen map[string]bool, key, what string) error {
@@ -384,9 +385,18 @@ func (s *Server) Validate() error {
 		site := s.Sites[i]
 		// Checked before site.validate() so the default-letsencrypt case reports
 		// the cloudflare_only pairing, not a missing ssl_email it would only
-		// need after dropping cloudflare_only anyway.
-		if site.SSL && s.CloudflareOnlyEnabled(site) && site.CertMode() == "letsencrypt" {
-			return fmt.Errorf("site %s: cloudflare_only cannot issue a Let's Encrypt certificate (a proxied DNS record never points at the origin); use ssl_mode: selfsigned (Cloudflare SSL mode %q) or disable cloudflare_only for this site", site.Domain, "Full")
+		// need after dropping cloudflare_only anyway. Every cert unit counts:
+		// an alias group's effective mode is refused like the site's own.
+		if site.SSL && s.CloudflareOnlyEnabled(site) {
+			for _, u := range site.CertUnits() {
+				if u.Mode != "letsencrypt" {
+					continue
+				}
+				if !u.Alias {
+					return fmt.Errorf("site %s: cloudflare_only cannot issue a Let's Encrypt certificate (a proxied DNS record never points at the origin); use ssl_mode: selfsigned (Cloudflare SSL mode %q) or disable cloudflare_only for this site", site.Domain, "Full")
+				}
+				return fmt.Errorf("site %s alias group %q: cloudflare_only cannot issue a Let's Encrypt certificate (a proxied DNS record never points at the origin); set ssl_mode: selfsigned on the group (Cloudflare SSL mode %q) or disable cloudflare_only for this site", site.Domain, u.Key, "Full")
+			}
 		}
 		if err := site.validate(); err != nil {
 			return fmt.Errorf("site %d: %w", i, err)
@@ -442,8 +452,29 @@ func (s *Server) Validate() error {
 			}
 		}
 		// Isolation requires a distinct domain, OS user, DB name, DB user and path.
+		// Site domains and alias names share one namespace: a hostname may
+		// name one site or one alias group, never two of anything.
+		if owner, ok := aliasOwner[site.Domain]; ok {
+			return fmt.Errorf("site %s: the domain is already an alias name in %s; every hostname may appear only once in the config", site.Domain, owner)
+		}
 		if err := dup(seenDomain, site.Domain, "domain"); err != nil {
 			return err
+		}
+		for _, a := range site.Aliases {
+			for _, n := range a.Names {
+				if seenDomain[n] {
+					why := "is already another site's domain"
+					switch {
+					case n == site.Domain:
+						why = "is the site's own domain"
+					case aliasOwner[n] != "":
+						why = "is already listed in " + aliasOwner[n]
+					}
+					return fmt.Errorf("site %s alias group %q: %q %s; every hostname may appear only once in the config (site domains and alias names share one namespace)", site.Domain, a.Key(), n, why)
+				}
+				seenDomain[n] = true
+				aliasOwner[n] = fmt.Sprintf("site %s alias group %q", site.Domain, a.Key())
+			}
 		}
 		if err := dup(seenUser, osUser, "os user"); err != nil {
 			return err
@@ -936,8 +967,67 @@ func (st *Site) validate() error {
 			return fmt.Errorf("ssl_email %q is not a valid email address", st.SSLEmail)
 		}
 	}
+	if err := validateAliases(*st); err != nil {
+		return err
+	}
 	if err := st.validateQueueDaemons(); err != nil {
 		return err
+	}
+	return nil
+}
+
+// validateAliases checks a site's alias groups on their own. The config-wide
+// rule that every hostname appears once (site domains and alias names share
+// one namespace) lives in Server.Validate, which sees every site, and so does
+// the cloudflare_only refusal. Errors name the site domain and the group key.
+// Alias names are not held to the 77-character domain cap: that cap protects
+// per-site artifact names derived from the domain, which aliases never feed.
+func validateAliases(site Site) error {
+	units := site.CertUnits()
+	for i, a := range site.Aliases {
+		if len(a.Names) == 0 {
+			return fmt.Errorf("%s aliases[%d]: names must list at least one hostname (the first one is the group's key)", site.Domain, i)
+		}
+		fail := func(format string, args ...any) error {
+			return fmt.Errorf("%s alias group %q: %s", site.Domain, a.Key(), fmt.Sprintf(format, args...))
+		}
+		if len(a.Names) > MaxAliasNames {
+			return fail("%d names, at most %d allowed per group (Let's Encrypt's limit of names per certificate); split it into several groups", len(a.Names), MaxAliasNames)
+		}
+		seen := make(map[string]bool, len(a.Names))
+		for _, n := range a.Names {
+			switch {
+			case !reHostname.MatchString(n):
+				return fail("%q is not a valid hostname", n)
+			case n != strings.ToLower(n):
+				return fail("%q must be lowercase: certbot lowercases DNS names while nginx and certificate file paths are case-sensitive", n)
+			case net.ParseIP(n) != nil:
+				return fail("%q is an IP address; an alias must be a DNS name (Let's Encrypt validates and nginx matches hostnames)", n)
+			case len(n) > MaxAliasNameLen:
+				return fail("%q is %d characters; an alias name may have at most %d (longer names overflow nginx's default server_names_hash_bucket_size, and nginx -t fails)", n, len(n), MaxAliasNameLen)
+			case seen[n]:
+				return fail("%q is listed twice in the group", n)
+			}
+			seen[n] = true
+		}
+		if a.SSLMode != "" {
+			if a.SSLMode != "letsencrypt" && a.SSLMode != "selfsigned" {
+				return fail("ssl_mode %q must be letsencrypt or selfsigned", a.SSLMode)
+			}
+			if !site.SSL {
+				return fail("ssl_mode is set but the site has ssl: false (a non-SSL site's aliases are plain HTTP, like the site); remove ssl_mode or enable ssl")
+			}
+		}
+		// The site's own Let's Encrypt check covers a group inheriting that
+		// mode; this one covers a Let's Encrypt group on a selfsigned site.
+		if site.SSL && units[i+1].Mode == "letsencrypt" {
+			if site.SSLEmail == "" {
+				return fail("a Let's Encrypt group needs the site's ssl_email (certbot's contact address)")
+			}
+			if !reEmail.MatchString(site.SSLEmail) {
+				return fail("ssl_email %q is not a valid email address", site.SSLEmail)
+			}
+		}
 	}
 	return nil
 }

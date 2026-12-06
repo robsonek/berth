@@ -1030,3 +1030,168 @@ func TestValidateAcceptsEveryAllowedPHPVersion(t *testing.T) {
 		}
 	}
 }
+
+// aliasServer is the valid fixture the alias tests build on: base() with an
+// SSL site on the default Let's Encrypt mode, so a group may set any ssl_mode.
+func aliasServer() *Server {
+	s := base()
+	s.Sites[0].SSL = true
+	s.Sites[0].SSLEmail = "ops@example.com"
+	return s
+}
+
+// g builds a Let's Encrypt alias group: its ssl_mode is spelled out, so it
+// stays a Let's Encrypt group on a selfsigned site (the "le group" rows).
+// gm builds a group with any ssl_mode; "" inherits the site's.
+func g(names ...string) SiteAlias { return SiteAlias{Names: names, SSLMode: "letsencrypt"} }
+
+func gm(mode string, names ...string) SiteAlias { return SiteAlias{Names: names, SSLMode: mode} }
+
+// aliases sets the fixture site's alias groups; noSSL, selfsignedNoEmail and
+// cfOnlySelfsigned then reshape the site around them.
+func aliases(groups ...SiteAlias) func(*Server) {
+	return func(s *Server) { s.Sites[0].Aliases = groups }
+}
+
+func noSSL(m func(*Server)) func(*Server) {
+	return func(s *Server) {
+		m(s)
+		s.Sites[0].SSL = false
+		s.Sites[0].SSLEmail = ""
+	}
+}
+
+func selfsignedNoEmail(m func(*Server)) func(*Server) {
+	return func(s *Server) {
+		m(s)
+		s.Sites[0].SSLMode = "selfsigned"
+		s.Sites[0].SSLEmail = ""
+	}
+}
+
+func cfOnlySelfsigned(m func(*Server)) func(*Server) {
+	return func(s *Server) {
+		m(s)
+		s.CloudflareOnly = true
+		s.Sites[0].SSLMode = "selfsigned"
+	}
+}
+
+func TestValidateSiteAliases(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Server)
+		want   string // error substring; "" = valid
+	}{
+		{"ok group", aliases(g("shop.example.net", "www.shop.example.net")), ""},
+		{"ok selfsigned group", aliases(gm("selfsigned", "shop.example.net")), ""},
+		{"empty names", aliases(g()), "names"},
+		{"uppercase", aliases(g("Shop.example.net")), "lowercase"},
+		{"trailing dot", aliases(g("shop.example.net.")), "not a valid hostname"},
+		{"ipv4 literal", aliases(g("203.0.113.7")), "IP address"},
+		{"47 chars", aliases(g(strings.Repeat("a", 35) + ".example.net")), "46"}, // 35+12 = 47
+		{"46 chars ok", aliases(g(strings.Repeat("a", 34) + ".example.net")), ""},
+		{"dup in group", aliases(g("shop.example.net", "shop.example.net")), "shop.example.net"},
+		{"dup across groups", aliases(g("shop.example.net"), g("shop.example.net")), "shop.example.net"},
+		{"equals own domain", aliases(g("app.example.com")), "app.example.com"},
+		{"bad ssl_mode", aliases(gm("acme", "shop.example.net")), "ssl_mode"},
+		{"ssl_mode on ssl:false site", noSSL(aliases(gm("selfsigned", "shop.example.net"))), "ssl"},
+		{"le group on selfsigned site needs email", selfsignedNoEmail(aliases(g("shop.example.net"))), "ssl_email"},
+		{"cloudflare_only + le group", cfOnlySelfsigned(aliases(g("shop.example.net"))), "cloudflare_only"},
+		// An empty ssl_mode inherits the site's mode, so these stay valid.
+		{"ok inherited-mode group", aliases(gm("", "shop.example.net")), ""},
+		{"ok two groups", aliases(g("shop.example.net", "www.shop.example.net"), gm("selfsigned", "store.example.org")), ""},
+		{"inherited selfsigned group needs no email", selfsignedNoEmail(aliases(gm("", "shop.example.net"))), ""},
+		{"cloudflare_only + inherited selfsigned group", cfOnlySelfsigned(aliases(gm("", "shop.example.net"))), ""},
+		{"plain-http aliases on ssl:false site", noSSL(aliases(gm("", "shop.example.net", "www.shop.example.net"))), ""},
+		{"le group on selfsigned site needs a valid email", func(s *Server) {
+			aliases(g("shop.example.net"))(s)
+			s.Sites[0].SSLMode = "selfsigned"
+			s.Sites[0].SSLEmail = "ops@example"
+		}, "ssl_email"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := aliasServer()
+			tc.mutate(s)
+			err := s.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want an error containing %q", err, tc.want)
+			}
+			if !strings.Contains(err.Error(), "app.example.com") {
+				t.Errorf("alias error must name the site domain: %v", err)
+			}
+		})
+	}
+}
+
+// TestValidateAliasErrorNamesSiteAndGroup pins the error shape: the site
+// domain and the group key, with the offending name when it is not the key.
+func TestValidateAliasErrorNamesSiteAndGroup(t *testing.T) {
+	s := aliasServer()
+	s.Sites[0].Aliases = []SiteAlias{g("shop.example.net", "www.Shop.example.net")}
+	err := s.Validate()
+	if err == nil {
+		t.Fatal("Validate() = nil, want the lowercase error")
+	}
+	for _, want := range []string{"app.example.com", `"shop.example.net"`, "www.Shop.example.net"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q must contain %q", err, want)
+		}
+	}
+}
+
+// TestValidateAliasCollidesWithOtherSiteDomain: site domains and alias names
+// share one namespace across the whole config, whichever site comes first.
+func TestValidateAliasCollidesWithOtherSiteDomain(t *testing.T) {
+	later := multiSite()
+	later.Sites[1].Aliases = []SiteAlias{gm("", "one.example.com")}
+	if err := later.Validate(); err == nil || !strings.Contains(err.Error(), "one.example.com") {
+		t.Fatalf("alias equal to an earlier site's domain: Validate() = %v, want an error naming one.example.com", err)
+	}
+
+	earlier := multiSite()
+	earlier.Sites[0].Aliases = []SiteAlias{gm("", "two.example.com")}
+	err := earlier.Validate()
+	if err == nil || !strings.Contains(err.Error(), "two.example.com") {
+		t.Fatalf("site domain equal to an earlier site's alias: Validate() = %v, want an error naming two.example.com", err)
+	}
+	if !strings.Contains(err.Error(), "alias") {
+		t.Errorf("a domain colliding with an alias must say so, not report two sites sharing a domain: %v", err)
+	}
+
+	acrossSites := multiSite()
+	acrossSites.Sites[0].Aliases = []SiteAlias{gm("", "shop.example.net")}
+	acrossSites.Sites[1].Aliases = []SiteAlias{gm("", "www.shop.example.net", "shop.example.net")}
+	if err := acrossSites.Validate(); err == nil || !strings.Contains(err.Error(), "shop.example.net") {
+		t.Fatalf("alias repeated across sites: Validate() = %v, want an error naming shop.example.net", err)
+	}
+}
+
+// TestValidateAliasNamesCap: at most 100 names per group (Let's Encrypt's
+// per-certificate limit); 100 is accepted, 101 is not.
+func TestValidateAliasNamesCap(t *testing.T) {
+	group := func(n int) SiteAlias {
+		names := make([]string, n)
+		for i := range names {
+			names[i] = fmt.Sprintf("s%03d.example.net", i)
+		}
+		return gm("", names...)
+	}
+	ok := aliasServer()
+	ok.Sites[0].Aliases = []SiteAlias{group(MaxAliasNames)}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("%d names must validate: %v", MaxAliasNames, err)
+	}
+	over := aliasServer()
+	over.Sites[0].Aliases = []SiteAlias{group(101)}
+	if err := over.Validate(); err == nil || !strings.Contains(err.Error(), "100") {
+		t.Fatalf("101 names: Validate() = %v, want an error containing 100", err)
+	}
+}
