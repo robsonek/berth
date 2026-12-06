@@ -87,6 +87,15 @@ context passed to `hostlock.Run` (or a parent of it), never only one derived
 inside `fn`: the ssh layer's cancel may close the connection, which ends the
 lock too, and with a live parent that reads as a lost lock.
 
+**Do not "harden" TLS or SSH by pinning key-exchange lists.** The HTTPS
+vhosts set no `ssl_ecdh_curve` on purpose: with OpenSSL 3.5+, which the
+`nginx` step requires (`nginx -V`), the default list leads with the hybrid
+post-quantum `X25519MLKEM768`. The usual hardening line (`X25519:prime256v1`)
+turns that off for every site; `TestNginxKeepsHybridPostQuantumKeyExchange`
+fails on it. Likewise the SSH client leaves `KeyExchanges` to x/crypto, whose
+default leads with `mlkem768x25519-sha256`
+(`TestClientNegotiatesHybridPostQuantumKex`).
+
 ## Frozen surfaces
 
 Each of these is pinned by a contract test. Changing one is a BREAKING change

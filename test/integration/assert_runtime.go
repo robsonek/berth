@@ -333,6 +333,14 @@ func assertSiteServesOwnContent(ctx context.Context, t *testing.T, c *bssh.Clien
 		} else if err := resp.TLS.PeerCertificates[0].VerifyHostname(site.Domain); err != nil {
 			t.Errorf("%s: SNI served a certificate not valid for the domain: %v", site.Domain, err)
 		}
+		// The key exchange must be the hybrid post-quantum group: berth's
+		// vhosts set no ssl_ecdh_curve, so nginx uses OpenSSL's default list,
+		// which leads with X25519MLKEM768 from OpenSSL 3.5 — the version the
+		// nginx step requires. Go's client offers it by default.
+		if st := resp.TLS; st != nil && (st.Version != tls.VersionTLS13 || st.CurveID != tls.X25519MLKEM768) {
+			t.Errorf("%s: TLS key exchange %s over %s, want the hybrid post-quantum %s over TLS 1.3",
+				site.Domain, st.CurveID, tls.VersionName(st.Version), tls.X25519MLKEM768)
+		}
 	}
 }
 

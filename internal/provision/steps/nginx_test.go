@@ -70,6 +70,7 @@ func stubEnsureRepoChain(f *bssh.FakeRunner, repo apt.Repo) {
 // override that stub after calling this.
 func stubNginxApplyTail(f *bssh.FakeRunner) {
 	stubNginxRepoAbsent(f)
+	stubNginxOpenSSLOK(f)
 	stubGzipFresh(f)
 	f.On("rm -f "+shQuote("/var/lib/berth/nginx.reloaded"), bssh.Result{})
 	f.On("rm -f "+shQuote(debianDefaultSite), bssh.Result{})
@@ -84,6 +85,7 @@ func TestNginxCheckSatisfiedWhenInstalledAndUp(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	stubGzipConverged(t, f, false)
 	f.On("dpkg -s nginx", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	stubNginxOpenSSLOK(f)
 	f.On("systemctl is-active nginx", bssh.Result{ExitCode: 0})
 	f.On("systemctl is-enabled nginx", bssh.Result{ExitCode: 0})
 	stubDefaultsAbsent(f)
@@ -105,6 +107,7 @@ func TestNginxCheckUnsatisfiedWhenConfNewerThanStamp(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	stubGzipConverged(t, f, false)
 	f.On("dpkg -s nginx", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	stubNginxOpenSSLOK(f)
 	f.On("systemctl is-active nginx", bssh.Result{ExitCode: 0})
 	f.On("systemctl is-enabled nginx", bssh.Result{ExitCode: 0})
 	stubDefaultsAbsent(f)
@@ -140,6 +143,7 @@ func TestNginxCheckUnsatisfiedWhenNotRunning(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	stubGzipFresh(f)
 	f.On("dpkg -s nginx", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	stubNginxOpenSSLOK(f)
 	f.On("systemctl is-active nginx", bssh.Result{ExitCode: 3}) // inactive
 	f.On("systemctl is-enabled nginx", bssh.Result{ExitCode: 0})
 	stubDefaultsAbsent(f)
@@ -157,6 +161,7 @@ func TestNginxCheckUnsatisfiedWhenDefaultSiteEnabled(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	stubGzipFresh(f)
 	f.On("dpkg -s nginx", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	stubNginxOpenSSLOK(f)
 	f.On("systemctl is-active nginx", bssh.Result{ExitCode: 0})
 	f.On("systemctl is-enabled nginx", bssh.Result{ExitCode: 0})
 	// The Debian default catch-all is still enabled.
@@ -202,6 +207,7 @@ func TestNginxCheckSourceNginxRequiresRepo(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	stubGzipConverged(t, f, false)
 	f.On("dpkg -s nginx", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	stubNginxOpenSSLOK(f)
 	f.On("systemctl is-active nginx", bssh.Result{ExitCode: 0})
 	f.On("systemctl is-enabled nginx", bssh.Result{ExitCode: 0})
 	stubDefaultsAbsent(f)
@@ -239,6 +245,7 @@ func TestNginxCheckUnsatisfiedWhenBridgeMissingOrForeign(t *testing.T) {
 		f := bssh.NewFakeRunner()
 		stubGzipFresh(f)
 		f.On("dpkg -s nginx", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+		stubNginxOpenSSLOK(f)
 		f.On("systemctl is-active nginx", bssh.Result{ExitCode: 0})
 		f.On("systemctl is-enabled nginx", bssh.Result{ExitCode: 0})
 		stubDefaultsAbsent(f)
@@ -269,6 +276,7 @@ func TestNginxApplyRefusesForeignSitesBridge(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	stubNginxRepoConverged(t, f) // repo converged: ensureOwnRepo skips EnsureRepo
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y nginx", bssh.Result{})
+	stubNginxOpenSSLOK(f)
 	f.On("rm -f "+shQuote("/var/lib/berth/nginx.reloaded"), bssh.Result{}) // stamp invalidation up front
 	f.On("install -d /etc/nginx/sites-available /etc/nginx/sites-enabled", bssh.Result{})
 	f.On("cat "+shQuote("/etc/nginx/conf.d/berth-sites.conf"), bssh.Result{ExitCode: 0, Stdout: "include /srv/legacy/*.conf;\n"}) // foreign
@@ -368,6 +376,7 @@ func TestNginxApplyInvalidatesBeforeMutationAndStampsAfterReload(t *testing.T) {
 // nginx.org source-list probe reads back absent (nothing to sweep).
 func stubNginxApplyUpToValidate(f *bssh.FakeRunner) {
 	stubNginxRepoAbsent(f)
+	stubNginxOpenSSLOK(f)
 	stubGzipFresh(f)
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y nginx", bssh.Result{})
 	f.On("systemctl enable nginx", bssh.Result{})
@@ -496,6 +505,7 @@ func TestNginxCheckDebianSourceFlagsLingeringRepo(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	stubGzipFresh(f)
 	f.On("dpkg -s nginx", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	stubNginxOpenSSLOK(f)
 	f.On("systemctl is-active nginx", bssh.Result{ExitCode: 0})
 	f.On("systemctl is-enabled nginx", bssh.Result{ExitCode: 0})
 	stubDefaultsAbsent(f)

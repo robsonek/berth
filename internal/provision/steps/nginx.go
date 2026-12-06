@@ -180,6 +180,15 @@ func (n nginx) Check(ctx context.Context, rc provision.RunCtx, s *config.Server,
 	if err != nil {
 		return provision.CheckResult{}, err
 	}
+	// The installed nginx must load OpenSSL 3.5+ (hybrid post-quantum TLS key
+	// exchange, nginxtls.go). A shortfall is reported, not refused: Apply's
+	// install may cure it, and Apply refuses whatever it cannot.
+	opensslShortfall := ""
+	if installed {
+		if opensslShortfall, err = nginxOpenSSLShortfall(ctx, r); err != nil {
+			return provision.CheckResult{}, err
+		}
+	}
 	up, err := serviceUp(ctx, r, "nginx")
 	if err != nil {
 		return provision.CheckResult{}, err
@@ -223,11 +232,19 @@ func (n nginx) Check(ctx context.Context, rc provision.RunCtx, s *config.Server,
 	if err != nil {
 		return provision.CheckResult{}, err
 	}
-	if !(installed && up && sourceOK && userOK && bridgeOK && defaultsDisabled && sweepOK && gzipOK) {
+	if !(installed && up && sourceOK && userOK && bridgeOK && defaultsDisabled && sweepOK && gzipOK) || opensslShortfall != "" {
+		reason := "nginx not installed, not running, not from the configured source, worker user not www-data, stock default site still enabled, a lingering nginx.org repo awaits removal, or the gzip drop-in is missing, stale or lingering"
+		changes := n.changes(s)
+		if opensslShortfall != "" {
+			// Also in Changes: status --drift shows a step's Changes, not its
+			// Reason, and the planned list alone reads the same as gzip drift.
+			reason = opensslShortfall
+			changes = append([]string{"fix: " + opensslShortfall}, changes...)
+		}
 		return provision.CheckResult{
 			Satisfied: false,
-			Reason:    "nginx not installed, not running, not from the configured source, worker user not www-data, stock default site still enabled, a lingering nginx.org repo awaits removal, or the gzip drop-in is missing, stale or lingering",
-			Changes:   n.changes(s),
+			Reason:    reason,
+			Changes:   changes,
 		}, nil
 	}
 	// The RUNNING nginx must postdate the core config this step owns: a crash
@@ -255,7 +272,7 @@ func (n nginx) Check(ctx context.Context, rc provision.RunCtx, s *config.Server,
 }
 
 func (nginx) changes(s *config.Server) []string {
-	out := []string{"install nginx (" + s.Nginx.Source + ")", "run workers as www-data", "disable stock default site(s)"}
+	out := []string{"install nginx (" + s.Nginx.Source + ")", "require nginx to load OpenSSL 3.5+ (hybrid post-quantum TLS key exchange)", "run workers as www-data", "disable stock default site(s)"}
 	if s.Nginx.GzipEnabled() {
 		out = append(out, "write gzip drop-in "+nginxGzipPath)
 	} else {
@@ -315,6 +332,15 @@ func (nginx) Apply(ctx context.Context, rc provision.RunCtx, s *config.Server, r
 	}
 	if err := upstreamInstall(s, useOrg)(ctx, r, "nginx"); err != nil {
 		return fmt.Errorf("install nginx: %w", err)
+	}
+	// Right after the install and before any start/reload berth issues: an
+	// nginx that does not load OpenSSL 3.5+ (no hybrid post-quantum key
+	// exchange) is refused here, ahead of the P13 deferral and the stamp. The
+	// package's own maintainer scripts may already have started or upgraded
+	// it; the refusal stops the run before berth writes, validates or
+	// (re)loads anything, and the error names the binary to replace.
+	if err := requireNginxOpenSSL(ctx, r); err != nil {
+		return err
 	}
 	if useOrg {
 		if err := bridgeNginxSitesLayout(ctx, r, rc.Force); err != nil {
