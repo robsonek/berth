@@ -25,6 +25,39 @@ if [ -z "$(printf '%s' "$body" | tr -d '[:space:]')" ]; then
   exit 1
 fi
 
+# GitHub renders a release body like a comment: every newline is a line
+# break. CHANGELOG.md keeps each paragraph and list item on one line; any
+# wrapped lines that slip in are joined here so the page still reflows.
+# Headings (# at column 0), list items, table rows, block quotes and rules
+# start a new line; blank lines end one; a paragraph keeps its first line's
+# indent (a list item's later paragraph stays inside the item); fenced code
+# blocks pass through untouched.
+body=$(printf '%s\n' "$body" | awk '
+  function flush() { if (cur != "") print cur; cur = ""; curind = -1 }
+  function indent(s) { return match(s, /[^[:space:]]/) - 1 }
+  BEGIN { curind = -1 }
+  /^[[:space:]]*(```|~~~)/ { flush(); print; fence = !fence; next }
+  fence { print; next }
+  /^[[:space:]]*$/ { flush(); print; next }
+  /^#+([[:space:]]|$)/ || /^[[:space:]]*\|/ || /^[[:space:]]*(-{3,}|\*{3,}|_{3,})[[:space:]]*$/ { flush(); print; next }
+  /^[[:space:]]*(>|[-*+][[:space:]])/ { flush(); cur = $0; curind = indent($0); next }
+  /^[[:space:]]*[0-9]+[.)][[:space:]]/ {
+    # An ordered marker opens a block at a block start, as a sibling of the
+    # current list item, or when it starts at 1; otherwise it is wrapped text
+    # (CommonMark: only a list starting at 1 may interrupt a paragraph).
+    if (cur == "" || (curind >= 0 && indent($0) <= curind) || $0 ~ /^[[:space:]]*1[.)][[:space:]]/) {
+      flush(); cur = $0; curind = indent($0); next
+    }
+  }
+  {
+    if (cur == "") { cur = $0; next }
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    cur = cur " " line
+  }
+  END { flush() }
+')
+
 printf '%s\n' "$body"
 
 prev=$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)
