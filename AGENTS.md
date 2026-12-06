@@ -172,6 +172,8 @@ documentation are **English only** and must contain no host names, IP addresses,
 credentials, or other environment-identifying data. Use `example.com` and the
 reserved `203.0.113.0/24` range in tests and examples.
 
+Markdown prose (`CHANGELOG.md`, `README.md`, docs, PR bodies) is written one line per paragraph and one line per list item — never hard-wrapped at a fixed column. GitHub renders every newline in a release body as a line break, and the release body is the tag's `CHANGELOG.md` section.
+
 Commands worth knowing:
 
 ```bash
