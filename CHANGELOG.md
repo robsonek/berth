@@ -23,14 +23,23 @@ files as before.
   self-signed directory are named after it): changing the later names
   re-issues the certificate with exactly the new list, reordering issues a new
   one, and removing a group sweeps its blocks, lineage, webroot and
-  self-signed directory. A Let's Encrypt group that needs a certificate while
-  one of its names does not resolve to the host is skipped with a warning,
-  even when an older certificate exists. Alias names are lowercase hostnames
-  of at most 46 characters (longer names overflow nginx's default
-  `server_names_hash_bucket_size`), at most 100 per group, and every hostname
-  appears once in the config. `berth status` reports each group's
-  certificate (an `aliases` list per site in `--json`, a line per group in the
-  drill-down, counted in the CERTS column). A group can run self-signed until
+  self-signed directory. A Let's Encrypt lineage already named like a group's
+  first name that berth did not issue is never re-issued; the group fails
+  with an error instead. A Let's Encrypt group that needs a certificate while
+  one of its names does not resolve to the host — or also resolves to an
+  address of the host's IPv4 or IPv6 family that is not the host's, such as a
+  stray AAAA record — is skipped with a warning, even when an older
+  certificate exists; when a reorder or a dropped first name re-keyed the
+  group, its old certificate is kept until the new one is issued. Alias names
+  are lowercase hostnames of at most 46 characters (longer names overflow
+  nginx's default `server_names_hash_bucket_size`), at most 100 per group, a
+  Let's Encrypt group's names have at least two labels, and every hostname
+  appears once in the config. A config with alias groups or
+  `nginx.reject_unknown_hosts` holds every site `domain` to the same 46
+  characters: a second server on a port makes nginx hash all server names.
+  `berth status` reports each group's certificate (an `aliases` list per site
+  in `--json`, a line per group in the drill-down, counted in the CERTS
+  column). A group can run self-signed until
   its DNS moves to the host, then switch to Let's Encrypt — the README's "One
   site, several domains" walks through the cutover.
 - **`nginx.reject_unknown_hosts` refuses names no site serves.** With it on,
@@ -39,18 +48,35 @@ files as before.
   name or the bare IP address gets its connection closed on port 80
   (`return 444`) and its TLS handshake refused on port 443 before any
   certificate is presented (`ssl_reject_handshake`), QUIC included with an
-  HTTP/3 site. Without it nginx answers such requests with the first site it
-  loaded and shows that site's certificate. With the knob on, the
-  application's `/up` health route, too, answers only through a configured
-  name. Default off; turning it off again removes the file berth wrote.
+  HTTP/3 site. An HTTP/1.1 request without a `Host` header gets nginx's bare
+  400, which names no nginx version (`server_tokens off`), and the catch-all
+  carries the site vhosts' TLS protocol, cipher and session settings, since
+  as the default server they govern the handshake on its ports. Without the
+  knob nginx answers such requests with the first site it loaded and shows
+  that site's certificate. With the knob on, the application's `/up` health
+  route, too, answers only through a configured name. Default off; turning it
+  off again removes the file berth wrote.
 
 ### Changed
 
 - **One failing certificate no longer stops the others.** The `tls` step now
   works through every site and alias group even after one fails, then reports
-  every failure together. Sweeping removed certificates and updating the
-  renewal hook still wait for a run without failures, as before. A single site
-  without aliases fails exactly as it did, with the same message.
+  every failure together. Sweeping removed certificates still waits for a run
+  without failures. With alias groups in the config, the renewal hook and
+  certbot's timer are converged even in a run with failures, so a group that
+  keeps failing cannot keep the other certificates from being reloaded after
+  their renewal; without alias groups they wait for a run without failures,
+  as before. A single site without aliases fails exactly as it did, with the
+  same message.
+
+### Fixed
+
+- **The orphan sweep keeps a renewal config whose certificate paths name
+  another lineage.** `certbot delete` follows the paths a renewal config
+  names, so deleting a hand-copied config could have deleted the other
+  lineage's certificate with it. A config is now swept only while its
+  archive and certificate paths are its own lineage's; any other is left
+  alone, like every lineage berth did not issue.
 
 ## [1.2.5] — 2026-12-06
 

@@ -89,9 +89,9 @@ lock too, and with a live parent that reads as a lost lock.
 
 **The `site` step and the `tls` swap must render a vhost byte for byte
 alike** — both go through one renderer, and any input not derived from static
-config (HSTS from certificate presence, say) makes every `site` run see drift;
-with alias groups that spans the whole vhost file, every group's blocks
-cert-aware on their own.
+config (HSTS from certificate presence, say) can make every `site` run see
+endless drift. With alias groups the rule spans the whole vhost file, and
+every group's blocks are cert-aware on their own.
 
 **Do not "harden" TLS or SSH by pinning key-exchange lists.** The HTTPS
 vhosts set no `ssl_ecdh_curve` on purpose: with OpenSSL 3.5+, which the
