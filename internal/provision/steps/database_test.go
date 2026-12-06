@@ -259,7 +259,7 @@ func TestDatabaseApplyHealsFromExistingEnvWithoutRewriting(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env already present
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_PASSWORD=Reused123\n"})
 	f.On("grep -m1 '^APP_KEY=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 1}) // absent -> not backfilled
@@ -291,7 +291,7 @@ func TestDatabaseApplyFailsWhenExistingEnvLacksPassword(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"}) // guard passes; the missing password fails later
+	stubEnvEngineMatch(f, s) // guard passes; the missing password fails later
 	stubBerthEnvKeys(f, s)
 	f.On("grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 1}) // key absent
 	err := Database(secret.NewRedactor()).Apply(context.Background(), provision.RunCtx{}, s, f)
@@ -315,7 +315,7 @@ func TestDatabaseCheckSatisfiedDoesNotReseedExistingEnv(t *testing.T) {
 	seedCache(t, s, map[string]string{s.SiteDBUser(s.Sites[0]): "pw123"})
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env present, driver matches
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("dpkg -s mariadb-server", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
@@ -345,7 +345,7 @@ const (
 // local-cache checks can still make Check unsatisfied.
 func stubGreenRemote(f *bssh.FakeRunner, s *config.Server) {
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("dpkg -s mariadb-server", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
@@ -889,7 +889,7 @@ func TestDatabaseApplyFailsWhenAppKeyGrepErrors(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env present
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_PASSWORD=existingpw\n"})
 	f.On("grep -m1 '^APP_KEY=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 2, Stderr: "grep: input: I/O error"})
@@ -904,7 +904,7 @@ func TestDatabaseCheckUnsatisfiedWhenDatabaseMissing(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env present, driver matches
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("dpkg -s mariadb-server", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
 	f.On("LC_ALL=C; export LC_ALL; grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s))+" | grep -Eq '^DB_PASSWORD=[A-Za-z0-9]+[[:space:]]*$'", bssh.Result{ExitCode: 0}) // credential present
@@ -927,7 +927,7 @@ func TestDatabaseCheckUnsatisfiedWhenUserOrGrantMissing(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env present, driver matches
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("dpkg -s mariadb-server", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
 	f.On("LC_ALL=C; export LC_ALL; grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s))+" | grep -Eq '^DB_PASSWORD=[A-Za-z0-9]+[[:space:]]*$'", bssh.Result{ExitCode: 0})
@@ -951,7 +951,7 @@ func TestDatabaseCheckUnsatisfiedWhenEnvLacksValidPassword(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env present, driver matches
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("dpkg -s mariadb-server", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
 	f.On("LC_ALL=C; export LC_ALL; grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s))+" | grep -Eq '^DB_PASSWORD=[A-Za-z0-9]+[[:space:]]*$'", bssh.Result{ExitCode: 1}) // no valid DB_PASSWORD on the first line (or key absent — same outcome)
@@ -1200,7 +1200,7 @@ func TestDatabaseApplyRejectsTamperedPassword(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env already present
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	// A tampered env value containing a quote must be rejected (defence-in-depth).
 	f.On("grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s)), bssh.Result{Stdout: "DB_PASSWORD=bad'value\n"})
@@ -1218,7 +1218,7 @@ func TestDatabaseApplyRejectsLeadingSpacePassword(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env already present
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	// A leading-space value fails Check's probe, so laundering it here would
 	// oscillate forever (Check unsatisfied, Apply "succeeds"). It must instead
@@ -1242,7 +1242,7 @@ func TestDatabaseApplyRejectsTrailingUnicodeSpacePassword(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env already present
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	// A trailing NBSP (U+00A0) is NOT [[:space:]] to the Check probe's C-locale
 	// grep, so Check rejects this line; trimming it away here would oscillate
@@ -1266,7 +1266,7 @@ func TestDatabaseApplyAcceptsTrailingASCIIWhitespacePassword(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env already present
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	// A trailing vertical tab IS [[:space:]] to the Check probe (POSIX C-locale
 	// set), so Apply must trim it the same way and reuse the value.
@@ -1422,7 +1422,7 @@ func TestDatabaseApplyClientAuthFileNeverRewritten(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env already present
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_PASSWORD=Reused123\n"})
 	f.On("grep -m1 '^APP_KEY=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 1}) // absent -> not backfilled
@@ -1449,7 +1449,7 @@ func stubDivergedEnv(f *bssh.FakeRunner, s *config.Server, newPW string) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_PASSWORD=" + newPW + "\n"})
 	f.On("grep -m1 '^APP_KEY=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "APP_KEY=" + divergedAppKey + "\n"})
@@ -1640,7 +1640,7 @@ func TestDatabaseCheckUnsatisfiedWhenClientAuthMissing(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env present, driver matches
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("dpkg -s mariadb-server", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
 	f.On("LC_ALL=C; export LC_ALL; grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s))+" | grep -Eq '^DB_PASSWORD=[A-Za-z0-9]+[[:space:]]*$'", bssh.Result{ExitCode: 0})
@@ -1662,15 +1662,16 @@ func TestDatabaseCheckUnsatisfiedWhenClientAuthMissing(t *testing.T) {
 
 func TestDatabaseCheckFailsLoudlyOnEngineEnvConflict(t *testing.T) {
 	chdirTemp(t)          // Check preflight-reads the local secret cache
-	s := databaseServer() // engine mariadb -> seeds DB_CONNECTION=mysql
+	s := databaseServer() // engine mariadb -> accepts DB_CONNECTION=mariadb or mysql
 	f := bssh.NewFakeRunner()
-	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env present
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=pgsql\n"})
+	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})                                                     // .env present
+	f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 1})                                    // one line, not accepted...
+	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=pgsql\n"}) // ...read back for the error
 	_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil {
 		t.Fatal("expected a loud error when DB_CONNECTION disagrees with database.engine")
 	}
-	for _, want := range []string{"DB_CONNECTION=pgsql", "mariadb", "mysql", envPath(s)} {
+	for _, want := range []string{"DB_CONNECTION=pgsql", "expects DB_CONNECTION=mariadb (or mysql)", "backups would dump the empty new one", envPath(s), "--force does not override"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q should mention %q", err, want)
 		}
@@ -1682,6 +1683,7 @@ func TestDatabaseCheckConflictGuardIgnoresForce(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
+	f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 1})
 	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=pgsql\n"})
 	_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{Force: true}, s, f)
 	if err == nil || !strings.Contains(err.Error(), "DB_CONNECTION") {
@@ -1693,11 +1695,11 @@ func TestDatabaseCheckFailsWhenExistingEnvLacksDBConnection(t *testing.T) {
 	chdirTemp(t) // Check preflight-reads the local secret cache
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
-	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})                    // .env present...
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 1}) // ...but no DB_CONNECTION line
+	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})                  // .env present...
+	f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 3}) // ...but no DB_CONNECTION line
 	_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{}, s, f)
-	if err == nil || !strings.Contains(err.Error(), "DB_CONNECTION") {
-		t.Fatalf("Check() = %v, want an error naming the missing DB_CONNECTION key", err)
+	if err == nil || !strings.Contains(err.Error(), "has no DB_CONNECTION") || !strings.Contains(err.Error(), "set DB_CONNECTION=mariadb") {
+		t.Fatalf("Check() = %v, want an error naming the missing DB_CONNECTION key and the seeded line", err)
 	}
 }
 
@@ -1705,12 +1707,123 @@ func TestDatabaseCheckFailsLoudlyOnEngineEnvConflictPostgres(t *testing.T) {
 	chdirTemp(t) // Check preflight-reads the local secret cache
 	s := databaseServer()
 	s.Database = config.Database{Engine: "postgres", Source: "debian"}
-	f := bssh.NewFakeRunner()
-	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
-	_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{}, s, f)
-	if err == nil || !strings.Contains(err.Error(), "pgsql") {
-		t.Fatalf("Check() = %v, want a conflict naming the expected driver pgsql", err)
+	for _, conn := range []string{"mysql", "mariadb"} {
+		f := bssh.NewFakeRunner()
+		f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
+		f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 1})
+		f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=" + conn + "\n"})
+		_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{}, s, f)
+		if err == nil || !strings.Contains(err.Error(), "has DB_CONNECTION="+conn) || !strings.Contains(err.Error(), "expects DB_CONNECTION=pgsql:") {
+			t.Fatalf("Check() with %s = %v, want a conflict naming %s and the expected pgsql", conn, err, conn)
+		}
+	}
+}
+
+// The probe's stdin is the engine's whole accept set: every connection in
+// the three quotings, the seeded connection's unquoted line first.
+func TestAssertEnvEngineMatchSendsTheEngineAcceptSet(t *testing.T) {
+	for engine, want := range map[string][]string{
+		"mariadb": {
+			"DB_CONNECTION=mariadb", `DB_CONNECTION="mariadb"`, "DB_CONNECTION='mariadb'",
+			"DB_CONNECTION=mysql", `DB_CONNECTION="mysql"`, "DB_CONNECTION='mysql'",
+		},
+		"postgres": {"DB_CONNECTION=pgsql", `DB_CONNECTION="pgsql"`, "DB_CONNECTION='pgsql'"},
+	} {
+		t.Run(engine, func(t *testing.T) {
+			s := databaseServer()
+			s.Database.Engine = engine
+			eng, err := dbpkg.Get(engine)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := bssh.NewFakeRunner()
+			f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
+			stubEnvEngineMatch(f, s)
+			if err := assertEnvEngineMatch(context.Background(), f, s, s.Sites[0], eng.EnvConnections()); err != nil {
+				t.Fatalf("assertEnvEngineMatch() = %v", err)
+			}
+			var stdin string
+			for _, c := range f.Calls() {
+				if c.Cmd == envLineInSetScript(envPath(s), dbConnectionKey) {
+					stdin = string(c.Stdin)
+				}
+			}
+			if stdin != strings.Join(want, "\n")+"\n" {
+				t.Errorf("probe stdin = %q, want %q", stdin, want)
+			}
+		})
+	}
+}
+
+// A duplicated or non-canonical DB_CONNECTION is refused whatever its values,
+// like every other berth-owned key, naming the seeded line to write.
+func TestAssertEnvEngineMatchRefusesDuplicateAndNonCanonical(t *testing.T) {
+	s := databaseServer()
+	conns := []string{"mariadb", "mysql"}
+	for name, tc := range map[string]struct {
+		res  bssh.Result
+		want string
+	}{
+		"duplicate":     {bssh.Result{ExitCode: 4, Stdout: "2\n"}, "DB_CONNECTION appears 2 times in " + envPath(s)},
+		"non-canonical": {bssh.Result{ExitCode: 5}, "write it as DB_CONNECTION=mariadb"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := bssh.NewFakeRunner()
+			f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
+			f.On(envLineInSetScript(envPath(s), dbConnectionKey), tc.res)
+			err := assertEnvEngineMatch(context.Background(), f, s, s.Sites[0], conns)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "--force does not override") {
+				t.Fatalf("assertEnvEngineMatch() = %v, want an error containing %q", err, tc.want)
+			}
+			for _, c := range f.Calls() {
+				if strings.HasPrefix(c.Cmd, "grep -m1 '^DB_CONNECTION=") {
+					t.Errorf("a duplicate or non-canonical verdict must not read a value back; ran %q", c.Cmd)
+				}
+			}
+		})
+	}
+}
+
+// Pins the real shell verdicts of the DB_CONNECTION probe over MariaDB's
+// accept set: both connections in every quoting pass (trailing whitespace
+// trimmed), another engine's connection or an inline comment does not, and
+// duplicates and non-canonical forms get their own verdicts.
+func TestEnvConnectionProbeShellVerdicts(t *testing.T) {
+	dir := t.TempDir()
+	env := filepath.Join(dir, ".env")
+	stdin, err := envAcceptStdin(envConnectionAccept([]string{"mariadb", "mysql"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, file string
+		exit       int
+	}{
+		{"mariadb", "APP_ENV=production\nDB_CONNECTION=mariadb\n", 0},
+		{"mysql", "DB_CONNECTION=mysql\n", 0},
+		{"double-quoted-mysql", `DB_CONNECTION="mysql"` + "\n", 0},
+		{"single-quoted-mariadb", "DB_CONNECTION='mariadb'\n", 0},
+		{"trailing-space", "DB_CONNECTION=mysql \n", 0},
+		{"trailing-vertical-tab", "DB_CONNECTION=mysql\v\n", 0},
+		{"trailing-form-feed", "DB_CONNECTION=mariadb\f\n", 0},
+		{"pgsql", "DB_CONNECTION=pgsql\n", 1},
+		{"quoted-pgsql", `DB_CONNECTION="pgsql"` + "\n", 1},
+		{"upper-case", "DB_CONNECTION=MARIADB\n", 1},
+		{"inline-comment", "DB_CONNECTION=mariadb # main\n", 1},
+		{"empty", "DB_CONNECTION=\n", 1},
+		{"absent", "APP_ENV=production\n", 3},
+		{"duplicate-even-if-both-accepted", "DB_CONNECTION=mariadb\nDB_CONNECTION=mysql\n", 4},
+		{"export", "export DB_CONNECTION=mariadb\n", 5},
+		{"spaces-around-equals", "DB_CONNECTION = mariadb\n", 5},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := os.WriteFile(env, []byte(c.file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := shellExit(t, envLineInSetScript(env, dbConnectionKey), string(stdin)); got != c.exit {
+				t.Fatalf("exit = %d, want %d", got, c.exit)
+			}
+		})
 	}
 }
 
@@ -1719,6 +1832,7 @@ func TestDatabaseApplyFailsOnEngineEnvConflictBeforeMutating(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env exists
+	f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 1})
 	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=pgsql\n"})
 	// NOTE: apt install is deliberately NOT stubbed — the guard must fire before it.
 	err := Database(secret.NewRedactor()).Apply(context.Background(), provision.RunCtx{}, s, f)
@@ -1748,6 +1862,7 @@ func TestDatabaseApplyPreScansAllSitesBeforeMutating(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(env0), bssh.Result{ExitCode: 1})                                                     // first site: no .env -> guard passes
 	f.On("test -e "+shQuote(env1), bssh.Result{ExitCode: 0})                                                     // second site: .env exists...
+	f.On(envLineInSetScript(env1, dbConnectionKey), bssh.Result{ExitCode: 1})                                    // ...one line, not accepted...
 	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(env1), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=pgsql\n"}) // ...conflicts
 	err := Database(secret.NewRedactor()).Apply(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil || !strings.Contains(err.Error(), "two.example.com") {
@@ -1762,12 +1877,12 @@ func TestDatabaseApplyPreScansAllSitesBeforeMutating(t *testing.T) {
 
 func TestDatabaseCheckFailsWhenGrepErrors(t *testing.T) {
 	chdirTemp(t) // Check preflight-reads the local secret cache
-	// grep exit >= 2 (unreadable input / I/O error) must be a hard error, not
+	// A probe exit 2 (unreadable input / I/O error) must be a hard error, not
 	// silently treated as "key absent".
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 2, Stderr: "grep: input: Permission denied"})
+	f.On(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 2, Stderr: "grep: input: Permission denied"})
 	_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{}, s, f)
 	if err == nil || !strings.Contains(err.Error(), "Permission denied") {
 		t.Fatalf("Check() = %v, want a hard error surfacing the grep stderr", err)
@@ -1775,29 +1890,19 @@ func TestDatabaseCheckFailsWhenGrepErrors(t *testing.T) {
 }
 
 func TestDatabaseCheckPassesWhenDBConnectionMatchesOrFileAbsent(t *testing.T) {
-	// A matching driver, and an ABSENT file, both stay silent; Check then
-	// proceeds to its normal flow (here: the not-installed early return). An
-	// existing file that merely lacks the key is covered separately (it errors).
-	// Trailing space, vertical tab, and form feed after the value are all
-	// trimmed (mirrors passwordFromEnv's ASCII set), so they still match.
+	// An accepted DB_CONNECTION line, and an ABSENT file, both stay silent;
+	// Check then proceeds to its normal flow (here: the not-installed early
+	// return). An existing file that merely lacks the key is covered
+	// separately (it errors); which lines are accepted is pinned against the
+	// real shell in TestEnvConnectionProbeShellVerdicts.
 	chdirTemp(t) // Check preflight-reads the local secret cache
-	cases := map[string]struct {
-		envExists int // test -e exit code
-		grep      *bssh.Result
-	}{
-		"matching driver":       {0, &bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"}},
-		"trailing space":        {0, &bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql \n"}},
-		"trailing vertical tab": {0, &bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\v\n"}},
-		"trailing form feed":    {0, &bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\f\n"}},
-		"file absent":           {1, nil},
-	}
-	for name, tc := range cases {
+	for name, envExists := range map[string]int{"accepted connection": 0, "file absent": 1} {
 		t.Run(name, func(t *testing.T) {
 			s := databaseServer()
 			f := bssh.NewFakeRunner()
-			f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: tc.envExists})
-			if tc.grep != nil {
-				f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), *tc.grep)
+			f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: envExists})
+			if envExists == 0 {
+				stubEnvEngineMatch(f, s)
 				stubBerthEnvKeys(f, s)
 			}
 			f.On("dpkg -s mariadb-server", bssh.Result{ExitCode: 1}) // not installed -> early unsatisfied
@@ -1869,7 +1974,7 @@ func TestDatabaseApplyBackfillsAppKeyFromExistingEnv(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0}) // .env present
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_PASSWORD=existingpw\n"})
 	f.On("grep -m1 '^APP_KEY=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "APP_KEY=" + envKey + "\n"})
@@ -1900,7 +2005,7 @@ func TestDatabaseApplySkipsNonBerthEnvAppKey(t *testing.T) {
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_PASSWORD=existingpw\n"})
 	f.On("grep -m1 '^APP_KEY=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "APP_KEY=base64:short\n"})
@@ -1981,7 +2086,7 @@ func TestDatabaseApplyRegistersPasswordBeforeAppKeyAcquisitionFails(t *testing.T
 	stubEngineRepoAbsent(f, apt.MariaDBOrg())
 	f.On("DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server", bssh.Result{})
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On("grep -m1 '^DB_PASSWORD=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_PASSWORD=Hunter22pw\n"})
 	f.OnError("grep -m1 '^APP_KEY=' "+shQuote(envPath(s)), errors.New("connection lost"))
@@ -2076,6 +2181,15 @@ func berthKeysServer() *config.Server {
 	s.Valkey = true
 	s.Sites[0].Database.User = "appuser"
 	return s
+}
+
+// stubEnvEngineMatch stubs assertEnvEngineMatch's DB_CONNECTION probe
+// (envLineInSetScript) for every site of s as agreeing (exit 0: the live line
+// names one of the engine's connections).
+func stubEnvEngineMatch(f *bssh.FakeRunner, s *config.Server) {
+	for _, site := range s.Sites {
+		f.On(envLineInSetScript(sharedEnvPath(site), dbConnectionKey), bssh.Result{})
+	}
 }
 
 // stubBerthEnvKeys stubs every envLineInSetScript probe assertEnvBerthKeys
@@ -2434,7 +2548,7 @@ func TestDatabaseRefusesNonCanonicalEnvKeyEvenWithForce(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On(envLineInSetScript(envPath(s), "DB_URL"), bssh.Result{ExitCode: 5})
 	want := "DB_URL is assigned in a form berth cannot verify in " + envPath(s)
@@ -2457,7 +2571,7 @@ func TestDatabaseRefusesDuplicatedEnvKeyEvenWithForce(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On(envLineInSetScript(envPath(s), "DB_DATABASE"), bssh.Result{ExitCode: 4, Stdout: "2\n"})
 	want := "DB_DATABASE appears 2 times in " + envPath(s) + "; keep exactly one line"
@@ -2641,7 +2755,7 @@ func TestDatabaseRefusesDBURLOverrideEvenWithForce(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On(envLineInSetScript(envPath(s), "DB_URL"), bssh.Result{ExitCode: 1})
 	const want = "DB_URL= (or no DB_URL line)"
@@ -2670,7 +2784,7 @@ func TestDatabaseCheckRefusesMismatchedEnvEvenWithForce(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On(envLineInSetScript(envPath(s), "DB_USERNAME"), bssh.Result{ExitCode: 1})
 	_, err := Database(secret.NewRedactor()).Check(context.Background(), provision.RunCtx{Force: true}, s, f)
@@ -2684,7 +2798,7 @@ func TestDatabaseApplyRefusesMismatchedEnvBeforeMutating(t *testing.T) {
 	s := databaseServer()
 	f := bssh.NewFakeRunner()
 	f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
-	f.On("grep -m1 '^DB_CONNECTION=' "+shQuote(envPath(s)), bssh.Result{ExitCode: 0, Stdout: "DB_CONNECTION=mysql\n"})
+	stubEnvEngineMatch(f, s)
 	stubBerthEnvKeys(f, s)
 	f.On(envLineInSetScript(envPath(s), "DB_DATABASE"), bssh.Result{ExitCode: 1})
 	// NOTE: apt install is deliberately NOT stubbed — the guard must fire before it.

@@ -240,7 +240,8 @@ func envValueMatches(ctx context.Context, r bssh.Runner, site config.Site, key, 
 }
 
 // envDBConnection reads the first DB_CONNECTION line of a site's shared/.env.
-// The caller must have confirmed the file exists (assertEnvEngineMatch does).
+// assertEnvEngineMatch calls it only after its probe found exactly one
+// canonical line that names no accepted connection, to quote that value.
 // hasKey is false only when the file has no DB_CONNECTION line (grep exit 1);
 // a grep exit >= 2 (unreadable input, I/O error) is a hard error rather than
 // silent absence. Unlike the DB_PASSWORD probes the value is not a secret, so
@@ -263,15 +264,33 @@ func envDBConnection(ctx context.Context, r bssh.Runner, site config.Site) (stri
 	}
 }
 
+// envConnectionAccept is the DB_CONNECTION accept set for an engine's
+// connections: each one unquoted, double- and single-quoted (envValueForms),
+// the seeded connection's unquoted line first — the canonical line a
+// non-canonical verdict prints.
+func envConnectionAccept(conns []string) []string {
+	var accept []string
+	for _, c := range conns {
+		accept = append(accept, envValueForms(dbConnectionKey, c).Accept...)
+	}
+	return accept
+}
+
 // assertEnvEngineMatch fails loudly when a site's shared/.env disagrees with
 // the configured database engine. A fresh box (no .env) is fine: the seed will
-// be consistent. An existing .env must carry a DB_CONNECTION matching the
-// engine's driver — its absence, or a different driver, is a hard error,
-// because .env is seed-if-absent and never rewritten, so a mismatch would
-// leave the app on the old engine while backups dump the empty new one and the
-// run still reports green. Deliberately NOT overridable by --force: the only
-// safe fixes are migrating the data and updating the env, or reverting config.
-func assertEnvEngineMatch(ctx context.Context, r bssh.Runner, s *config.Server, site config.Site, driver string) error {
+// be consistent. An existing .env must carry exactly one canonical
+// DB_CONNECTION line naming one of the engine's connections (conns, from
+// Engine.EnvConnections; the first is the one berth seeds), unquoted, double-
+// or single-quoted — its absence, or another engine's connection, is a hard
+// error, because .env is seed-if-absent and never rewritten, so a mismatch
+// would leave the app on the old engine while backups dump the empty new one
+// and the run still reports green. The line is probed like every other
+// berth-owned key (envLineInSet): a duplicated key or a non-canonical
+// assignment is refused whatever the values. Only on a mismatch is the line
+// read back, so the error can name the connection the app uses (not a
+// secret). Deliberately NOT overridable by --force: the only safe fixes are
+// migrating the data and updating the env, or reverting config.
+func assertEnvEngineMatch(ctx context.Context, r bssh.Runner, s *config.Server, site config.Site, conns []string) error {
 	exists, err := fileExists(ctx, r, sharedEnvPath(site))
 	if err != nil {
 		return err
@@ -279,19 +298,39 @@ func assertEnvEngineMatch(ctx context.Context, r bssh.Runner, s *config.Server, 
 	if !exists {
 		return nil
 	}
+	if len(conns) == 0 {
+		return fmt.Errorf("database.engine %s accepts no %s value", s.Database.Engine, dbConnectionKey)
+	}
+	match, present, err := envLineInSet(ctx, r, site, dbConnectionKey, envConnectionAccept(conns))
+	var dup *envDuplicateKeyError
+	var nonCanonical *envNonCanonicalKeyError
+	if errors.As(err, &dup) || errors.As(err, &nonCanonical) {
+		return fmt.Errorf("shared/.env for %s: %w; berth reads it to tell which database engine the app uses (--force does not override this check)", site.Domain, err)
+	}
+	if err != nil {
+		return err
+	}
+	if match {
+		return nil
+	}
+	missing := fmt.Errorf("shared/.env for %s exists but has no %s; berth always seeds it, so its absence leaves the app's effective database engine unknown — set %s=%s (matching database.engine %s) or remove %s to have berth re-seed it",
+		site.Domain, dbConnectionKey, dbConnectionKey, conns[0], s.Database.Engine, sharedEnvPath(site))
+	if !present {
+		return missing
+	}
 	val, hasKey, err := envDBConnection(ctx, r, site)
 	if err != nil {
 		return err
 	}
 	if !hasKey {
-		return fmt.Errorf("shared/.env for %s exists but has no %s; berth always seeds it, so its absence leaves the app's effective database engine unknown — set %s=%s (matching database.engine %s) or remove %s to have berth re-seed it",
-			site.Domain, dbConnectionKey, dbConnectionKey, driver, s.Database.Engine, sharedEnvPath(site))
+		return missing
 	}
-	if val != driver {
-		return fmt.Errorf("shared/.env for %s has %s=%s but database.engine %s seeds %s=%s: the app keeps talking to the old engine while backups would dump the empty new one; migrate the data and update %s, or revert database.engine (--force does not override this check)",
-			site.Domain, dbConnectionKey, val, s.Database.Engine, dbConnectionKey, driver, sharedEnvPath(site))
+	expect := dbConnectionKey + "=" + conns[0]
+	if len(conns) > 1 {
+		expect += " (or " + strings.Join(conns[1:], ", ") + ")"
 	}
-	return nil
+	return fmt.Errorf("shared/.env for %s has %s=%s but database.engine %s expects %s: the app keeps talking to the old engine while backups would dump the empty new one; migrate the data and update %s, or revert database.engine (--force does not override this check)",
+		site.Domain, dbConnectionKey, val, s.Database.Engine, expect, sharedEnvPath(site))
 }
 
 // envExpectation is one shared/.env key whose value berth provisions
@@ -569,9 +608,9 @@ func (d database) Check(ctx context.Context, rc provision.RunCtx, s *config.Serv
 	// key) is checked before the installed probe because an engine switch
 	// makes Check early-return on the missing new server package and never
 	// reach the per-site probes otherwise.
-	driver, _, _, _ := eng.EnvConnection()
+	conns := eng.EnvConnections()
 	for _, site := range s.Sites {
-		if err := assertEnvEngineMatch(ctx, r, s, site, driver); err != nil {
+		if err := assertEnvEngineMatch(ctx, r, s, site, conns); err != nil {
 			return provision.CheckResult{}, err
 		}
 		if err := assertEnvBerthKeys(ctx, r, s, site); err != nil {
@@ -788,8 +827,9 @@ func (d database) Apply(ctx context.Context, rc provision.RunCtx, s *config.Serv
 	// Pre-scan every site BEFORE touching apt/repos/SQL: an engine switch (or
 	// an env disagreeing on a berth-provisioned key) must abort before the new
 	// server is even installed.
+	conns := eng.EnvConnections()
 	for _, site := range s.Sites {
-		if err := assertEnvEngineMatch(ctx, r, s, site, driver); err != nil {
+		if err := assertEnvEngineMatch(ctx, r, s, site, conns); err != nil {
 			return err
 		}
 		if err := assertEnvBerthKeys(ctx, r, s, site); err != nil {

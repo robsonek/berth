@@ -1791,10 +1791,11 @@ func (r *recordingRunner) answerEnvValueMatch(path, key string, stdin []byte) bs
 }
 
 // envLineInSetFixtureKey returns the key when cmd is the exact
-// envLineInSetScript probe for one of the keys berthOwnedEnv lists, aimed
+// envLineInSetScript probe for DB_CONNECTION (assertEnvEngineMatch) or one
+// of the keys berthOwnedEnv lists, aimed
 // at the fixture site's shared/.env; "" otherwise.
 func envLineInSetFixtureKey(cmd string) string {
-	for _, key := range []string{"DB_DATABASE", "DB_USERNAME", "DB_URL", "REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD", "REDIS_URL", "REDIS_CLIENT"} {
+	for _, key := range []string{"DB_CONNECTION", "DB_DATABASE", "DB_USERNAME", "DB_URL", "REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD", "REDIS_URL", "REDIS_CLIENT"} {
 		if cmd == envLineInSetProbeCmd(fixtureSharedEnv, key) {
 			return key
 		}

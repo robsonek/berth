@@ -1574,11 +1574,11 @@ func (h *fakeHost) modelCertUnit(u config.CertUnit) {
 // purpose, so a production seed change makes database.Check's probes read
 // honestly different bytes here — and the serialization is the SAME
 // secret.EnvFile the seed calls (sorted keys, one KEY=value per line).
-// database.Check never hashes this file; it greps the DB_CONNECTION,
+// database.Check never hashes this file; it probes the DB_CONNECTION,
 // DB_PASSWORD and APP_KEY lines and compares the latter two against the
 // seeded local cache, so the fixture values must be the cache's values —
-// and DB_CONNECTION must be the engine's driver, or assertEnvEngineMatch
-// rightly hard-errors. assertEnvBerthKeys also reads DB_DATABASE,
+// and DB_CONNECTION must be one of the engine's connections, or
+// assertEnvEngineMatch rightly hard-errors. assertEnvBerthKeys also reads DB_DATABASE,
 // DB_USERNAME, REDIS_HOST, REDIS_PORT and REDIS_CLIENT (and REDIS_PASSWORD,
 // DB_URL and REDIS_URL, absent here as the seed leaves them), so those must
 // be the site's derived identities, its own Valkey socket and phpredis, or
@@ -1592,7 +1592,7 @@ func fixtureSharedEnvBody(s *config.Server) []byte {
 		"APP_DEBUG":        "false",
 		"APP_URL":          "https://app.example.com",
 		"APP_KEY":          fixtureAppKey,
-		"DB_CONNECTION":    "mysql",
+		"DB_CONNECTION":    "mariadb",
 		"DB_HOST":          "localhost",
 		"DB_PORT":          "3306",
 		"DB_DATABASE":      "app",
