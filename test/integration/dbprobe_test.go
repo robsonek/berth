@@ -109,6 +109,7 @@ func TestEnvConnectionProbeBridgeVerdicts(t *testing.T) {
 		{"missing", "APP_ENV=production\n", 3},
 		{"duplicate", "DB_CONNECTION=mysql\nDB_CONNECTION=mysql\n", 4},
 		{"quoted-name", "DB_CONNECTION=mysql\n\"DB_CONNECTION\"=pgsql\n", 5},
+		{"bare-name-clears-it", "DB_CONNECTION=mysql\nDB_CONNECTION\n", 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.WriteFile(env, []byte(tc.file), 0o600); err != nil {

@@ -1819,7 +1819,7 @@ func (r *recordingRunner) answerEnvLineInSet(path, key string, stdin []byte) bss
 		return bssh.Result{ExitCode: 2}
 	}
 	q := regexp.QuoteMeta(key)
-	assigns := regexp.MustCompile(`^[[:space:]]*(export[[:space:]]+)?(` + q + `|"` + q + `"|'` + q + `')[[:space:]]*=`)
+	assigns := regexp.MustCompile(`^[[:space:]]*(export[[:space:]]+)?(` + q + `|"` + q + `"|'` + q + `')[[:space:]]*(=|$)`)
 	t, n := 0, 0
 	for _, l := range strings.Split(file.content, "\n") {
 		if assigns.MatchString(l) {

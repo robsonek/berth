@@ -1778,7 +1778,7 @@ func TestAssertEnvEngineMatchNeverReadsTheValue(t *testing.T) {
 	if err == nil {
 		t.Fatal("an unrecognised DB_CONNECTION must be refused")
 	}
-	for _, want := range []string{"names none of Laravel's database connections (sqlite, mysql, mariadb, pgsql, sqlsrv; the value is not shown)", "expects DB_CONNECTION=mariadb (or mysql)", "--force does not override"} {
+	for _, want := range []string{"has a DB_CONNECTION line berth cannot verify", "none of Laravel's connections (sqlite, mysql, mariadb, pgsql, sqlsrv)", "the value is not shown", "write it as DB_CONNECTION=mariadb (or mysql)", "--force does not override"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q should mention %q", err, want)
 		}
@@ -1803,6 +1803,62 @@ func TestAssertEnvEngineMatchNeverReadsTheValue(t *testing.T) {
 	want := []string{forms("mariadb", "mysql"), forms("sqlite"), forms("pgsql"), forms("sqlsrv")}
 	if strings.Join(stdins, "|") != strings.Join(want, "|") {
 		t.Errorf("probe stdins = %q, want %q", stdins, want)
+	}
+}
+
+// The identification probes run after the first one saw exactly one
+// canonical line; a duplicate, non-canonical or vanished key in between means
+// the file changed under them, and no verdict of that pass may be reported
+// (a non-canonical verdict would otherwise suggest writing the probed
+// connection, not the engine's).
+func TestAssertEnvEngineMatchFileChangedMidIdentification(t *testing.T) {
+	s := databaseServer()
+	for name, mid := range map[string]bssh.Result{
+		"duplicate":     {ExitCode: 4, Stdout: "2\n"},
+		"non-canonical": {ExitCode: 5},
+		"vanished":      {ExitCode: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := bssh.NewFakeRunner()
+			f.On("test -e "+shQuote(envPath(s)), bssh.Result{ExitCode: 0})
+			f.OnSeq(envLineInSetScript(envPath(s), dbConnectionKey), bssh.Result{ExitCode: 1}, mid)
+			err := assertEnvEngineMatch(context.Background(), f, s, s.Sites[0], []string{"mariadb", "mysql"})
+			if err == nil || !strings.Contains(err.Error(), "changed while berth was reading DB_CONNECTION; run berth again") {
+				t.Fatalf("assertEnvEngineMatch() = %v, want the changed-file error", err)
+			}
+			if strings.Contains(err.Error(), "sqlite") {
+				t.Errorf("error %q must not suggest the probed connection", err)
+			}
+		})
+	}
+}
+
+// Every probe the engine check sends on a mismatch — the accept set, then
+// one Laravel connection at a time — is an audited read-only (command,
+// stdin) pair, for both engines: the converged fixtures never reach this
+// branch, but status --drift on a mismatching host does.
+func TestAssertEnvEngineMatchMismatchProbesAreAudited(t *testing.T) {
+	for _, engine := range []string{"mariadb", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			s := databaseServer()
+			s.Database.Engine = engine
+			s.Sites[0].DeployPath = strings.TrimSuffix(fixtureSharedEnv, "/shared/.env")
+			eng, err := dbpkg.Get(engine)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := bssh.NewFakeRunner()
+			f.On("test -e "+shQuote(fixtureSharedEnv), bssh.Result{ExitCode: 0})
+			stubEnvConnectionSelects(f, fixtureSharedEnv, s, "")
+			if err := assertEnvEngineMatch(context.Background(), f, s, s.Sites[0], eng.EnvConnections()); err == nil {
+				t.Fatal("an unrecognised DB_CONNECTION must be refused")
+			}
+			for _, c := range f.Calls() {
+				if got, why := classifyCommand(c.Cmd, c.Stdin); got != cmdAudited && got != cmdReadOnly {
+					t.Errorf("probe %q with stdin %q classified %v: %s", c.Cmd, c.Stdin, got, why)
+				}
+			}
+		})
 	}
 }
 
@@ -1867,6 +1923,7 @@ func TestEnvConnectionProbeShellVerdicts(t *testing.T) {
 		{"export", "export DB_CONNECTION=mariadb\n", 5},
 		{"spaces-around-equals", "DB_CONNECTION = mariadb\n", 5},
 		{"canonical-then-quoted-name", "DB_CONNECTION=mariadb\n'DB_CONNECTION'=pgsql\n", 5},
+		{"canonical-then-bare-quoted-name", "DB_CONNECTION=mariadb\n'DB_CONNECTION'\n", 5},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if err := os.WriteFile(env, []byte(c.file), 0o600); err != nil {
@@ -2359,6 +2416,12 @@ func TestEnvLineInSetScriptRealShell(t *testing.T) {
 		{"canonical-then-quoted-name", "DB_USERNAME", "DB_USERNAME=appuser\n\"DB_USERNAME\"=other\n", 5},
 		{"unbalanced-quote-is-not-the-key", "DB_URL", `"DB_URL=x` + "\n", 3},
 		{"quoted-longer-key-is-ignored", "DB_URL", `"DB_URL_OLD"=x` + "\n", 3},
+		// A name with no `=` clears the key in phpdotenv (a later one wins).
+		{"bare-name-after-canonical", "DB_USERNAME", "DB_USERNAME=appuser\nDB_USERNAME\n", 5},
+		{"bare-quoted-name", "DB_USERNAME", "DB_USERNAME=appuser\n'DB_USERNAME'\n", 5},
+		{"bare-export-name", "DB_URL", "export DB_URL\n", 5},
+		{"bare-name-trailing-space", "DB_URL", "DB_URL  \n", 5},
+		{"bare-longer-key-is-ignored", "DB_URL", "DB_URL_OLD\n", 3},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -2536,7 +2599,7 @@ func TestEnvLineInSetExitMap(t *testing.T) {
 	if !errors.As(err, &nc) || nc.Key != "DB_USERNAME" || nc.Path != sharedEnvPath(site) || nc.Canonical != "DB_USERNAME=appuser" || match || !present {
 		t.Fatalf("exit 5: got (%v, %v, %#v), want (false, true, envNonCanonicalKeyError{DB_USERNAME, %s, DB_USERNAME=appuser})", match, present, err, sharedEnvPath(site))
 	}
-	if want := "DB_USERNAME is assigned in a form berth cannot verify in " + sharedEnvPath(site) + " (export, a quoted name, leading space or spaces around =); write it as DB_USERNAME=appuser"; err.Error() != want {
+	if want := "DB_USERNAME is assigned in a form berth cannot verify in " + sharedEnvPath(site) + " (export, a quoted name, a name without =, leading space or spaces around =); write it as DB_USERNAME=appuser"; err.Error() != want {
 		t.Errorf("non-canonical error = %q, want %q", err, want)
 	}
 	// A count the script cannot have printed is a hard probe error — not a
@@ -2606,8 +2669,8 @@ func TestAssertEnvBerthKeysRefusesNonCanonicalForms(t *testing.T) {
 		t.Fatal("want one error naming the non-canonical keys, the duplicate and the mismatch")
 	}
 	for _, want := range []string{
-		"DB_USERNAME is assigned in a form berth cannot verify in " + envPath(s) + " (export, a quoted name, leading space or spaces around =); write it as DB_USERNAME=appuser",
-		"DB_URL is assigned in a form berth cannot verify in " + envPath(s) + " (export, a quoted name, leading space or spaces around =); write it as DB_URL=",
+		"DB_USERNAME is assigned in a form berth cannot verify in " + envPath(s) + " (export, a quoted name, a name without =, leading space or spaces around =); write it as DB_USERNAME=appuser",
+		"DB_URL is assigned in a form berth cannot verify in " + envPath(s) + " (export, a quoted name, a name without =, leading space or spaces around =); write it as DB_URL=",
 		"REDIS_PASSWORD appears 2 times in " + envPath(s) + "; keep exactly one line",
 		"expected REDIS_HOST=" + valkeySocketPath(site.Domain),
 		"--force does not override this check",

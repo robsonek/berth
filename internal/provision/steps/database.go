@@ -302,26 +302,30 @@ func assertEnvEngineMatch(ctx context.Context, r bssh.Runner, s *config.Server, 
 		return fmt.Errorf("shared/.env for %s exists but has no %s; berth always seeds it, so its absence leaves the app's effective database engine unknown — set %s=%s (matching database.engine %s) or remove %s to have berth re-seed it",
 			site.Domain, dbConnectionKey, dbConnectionKey, conns[0], s.Database.Engine, sharedEnvPath(site))
 	}
-	has := "a " + dbConnectionKey + " that names none of Laravel's database connections (" + strings.Join(laravelConnections, ", ") + "; the value is not shown)"
-	for _, c := range laravelConnections {
-		if slices.Contains(conns, c) {
-			continue
-		}
-		selects, _, err := envLineInSet(ctx, r, site, dbConnectionKey, envConnectionAccept([]string{c}))
-		if err != nil {
-			return err
-		}
-		if selects {
-			has = dbConnectionKey + "=" + c
-			break
-		}
-	}
 	expect := dbConnectionKey + "=" + conns[0]
 	if len(conns) > 1 {
 		expect += " (or " + strings.Join(conns[1:], ", ") + ")"
 	}
-	return fmt.Errorf("shared/.env for %s has %s but database.engine %s expects %s: the app keeps talking to the old engine while backups would dump the empty new one; migrate the data and update %s, or revert database.engine (--force does not override this check)",
-		site.Domain, has, s.Database.Engine, expect, sharedEnvPath(site))
+	for _, c := range laravelConnections {
+		if slices.Contains(conns, c) {
+			continue
+		}
+		selects, present, err := envLineInSet(ctx, r, site, dbConnectionKey, envConnectionAccept([]string{c}))
+		if errors.As(err, &dup) || errors.As(err, &nonCanonical) || (err == nil && !present) {
+			// The line was one canonical assignment a moment ago: the file
+			// changed under the probes, and no verdict of this pass holds.
+			return fmt.Errorf("shared/.env for %s changed while berth was reading %s; run berth again (--force does not override this check)", site.Domain, dbConnectionKey)
+		}
+		if err != nil {
+			return err
+		}
+		if selects {
+			return fmt.Errorf("shared/.env for %s has %s=%s but database.engine %s expects %s: the app keeps talking to the old engine while backups would dump the empty new one; migrate the data and update %s, or revert database.engine (--force does not override this check)",
+				site.Domain, dbConnectionKey, c, s.Database.Engine, expect, sharedEnvPath(site))
+		}
+	}
+	return fmt.Errorf("shared/.env for %s has a %s line berth cannot verify: it is none of Laravel's connections (%s) written as KEY=value, KEY=\"value\" or KEY='value' (an inline comment counts against it; the value is not shown); write it as %s, or — if the app does use another engine — migrate the data or revert database.engine (--force does not override this check)",
+		site.Domain, dbConnectionKey, strings.Join(laravelConnections, ", "), expect)
 }
 
 // envExpectation is one shared/.env key whose value berth provisions
@@ -396,14 +400,14 @@ func berthOwnedEnv(s *config.Server, site config.Site) []envExpectation {
 
 // envLineInSetScript builds the exact shell script envLineInSet runs. It
 // first COUNTS every line that assigns <key> in any form phpdotenv reads
-// (`grep -cE`, ERE `^[[:space:]]*(export[[:space:]]+)?(<key>|"<key>"|'<key>')[[:space:]]*=`
-// — phpdotenv strips one pair of matching quotes from a name; each single
-// quote reaches grep by closing, escaping and reopening the shell's
-// single-quoted pattern) and then the canonical
+// (`grep -cE`, ERE `^[[:space:]]*(export[[:space:]]+)?(<key>|"<key>"|'<key>')[[:space:]]*(=|$)`
+// — phpdotenv strips one pair of matching quotes from a name, and a name
+// with no `=` CLEARS the key; each single quote reaches grep by closing,
+// escaping and reopening the shell's single-quoted pattern) and then the canonical
 // <key>= lines (`grep -c '^<key>='`), both under the C-locale pin with
 // explicit exit mapping. Fewer canonical lines than assignments means some
-// line uses `export`, a quoted name, leading whitespace or spaces around
-// `=`: the probe cannot verify such a line (it could set the key, or
+// line uses `export`, a quoted name, a bare name, leading whitespace or
+// spaces around `=`: the probe cannot verify such a line (it could set the key, or
 // override a correct canonical line, unseen), so that is a verdict of its
 // own whatever the values. A comment (`#export KEY=`) or a longer key
 // (`KEY_OLD=`) matches neither count. Next, a key on more than one line is a
@@ -424,7 +428,7 @@ func berthOwnedEnv(s *config.Server, site config.Site) []envExpectation {
 // verdict but 4 prints nothing. Shared with the real-shell test in
 // database_test.go so the tested bytes are the production bytes.
 func envLineInSetScript(path, key string) string {
-	return cLocalePin + "t=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?(" + key + `|"` + key + `"|'\''` + key + `'\'')[[:space:]]*=' ` + shQuote(path) + "); s=$?; " +
+	return cLocalePin + "t=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?(" + key + `|"` + key + `"|'\''` + key + `'\'')[[:space:]]*(=|$)' ` + shQuote(path) + "); s=$?; " +
 		"if [ $s -eq 1 ]; then exit 3; elif [ $s -ne 0 ]; then exit 2; fi; " +
 		"n=$(grep -c '^" + key + "=' " + shQuote(path) + "); s=$?; " +
 		"if [ $s -gt 1 ]; then exit 2; fi; " +
@@ -450,7 +454,8 @@ func (e *envDuplicateKeyError) Error() string {
 
 // envNonCanonicalKeyError reports a berth-owned key assigned in a form the
 // probe cannot verify: `export KEY=`, a quoted name (`"KEY"=`, `'KEY'=`),
-// leading whitespace or spaces around `=`. phpdotenv reads every one of them, but the ^KEY= anchor sees none, so
+// a bare name with no `=` (which clears the key), leading whitespace or
+// spaces around `=`. phpdotenv reads every one of them, but the ^KEY= anchor sees none, so
 // such a line could set the key (or override a correct canonical line)
 // unseen. It names the key, the path and the canonical line to write —
 // never a value.
@@ -461,7 +466,7 @@ type envNonCanonicalKeyError struct {
 }
 
 func (e *envNonCanonicalKeyError) Error() string {
-	return fmt.Sprintf("%s is assigned in a form berth cannot verify in %s (export, a quoted name, leading space or spaces around =); write it as %s", e.Key, e.Path, e.Canonical)
+	return fmt.Sprintf("%s is assigned in a form berth cannot verify in %s (export, a quoted name, a name without =, leading space or spaces around =); write it as %s", e.Key, e.Path, e.Canonical)
 }
 
 // envAcceptStdin serializes an accept set into envLineInSetScript's stdin:

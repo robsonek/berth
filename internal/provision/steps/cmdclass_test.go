@@ -999,7 +999,7 @@ func envValueMatchProbeCmd(path, key string) string {
 // envLineInSetProbeCmd mirrors envLineInSetScript's composition
 // (database.go) — a copy on purpose (see auditedScripts and auditedStdin).
 func envLineInSetProbeCmd(path, key string) string {
-	return "LC_ALL=C; export LC_ALL; t=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?(" + key + `|"` + key + `"|'\''` + key + `'\'')[[:space:]]*=' ` + shQuote(path) + "); s=$?; " +
+	return "LC_ALL=C; export LC_ALL; t=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?(" + key + `|"` + key + `"|'\''` + key + `'\'')[[:space:]]*(=|$)' ` + shQuote(path) + "); s=$?; " +
 		"if [ $s -eq 1 ]; then exit 3; elif [ $s -ne 0 ]; then exit 2; fi; " +
 		"n=$(grep -c '^" + key + "=' " + shQuote(path) + "); s=$?; " +
 		"if [ $s -gt 1 ]; then exit 2; fi; " +
@@ -1097,6 +1097,14 @@ var auditedStdin = map[stdinKey]string{
 	// mariadb then mysql, the postgres variant's pgsql. Same data-only use.
 	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "mariadb") + envValueFormsStdin("DB_CONNECTION", "mysql")}: "envLineInSetScript (database.go), DB_CONNECTION accept set (mariadb engine): stdin lines are read into a variable and string-compared — data, not a program",
 	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "pgsql")}:                                                  "envLineInSetScript (database.go), DB_CONNECTION accept set (postgres engine): stdin lines are read into a variable and string-compared — data, not a program",
+	// On a mismatch assertEnvEngineMatch names the connection the line selects
+	// by re-running the probe once per Laravel connection (laravelConnections)
+	// the engine does not accept, one connection's three quotings per stdin —
+	// pgsql's set is the row above. Same data-only use.
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "sqlite")}:  "envLineInSetScript (database.go), DB_CONNECTION identification (sqlite): stdin lines are read into a variable and string-compared — data, not a program",
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "mysql")}:   "envLineInSetScript (database.go), DB_CONNECTION identification (mysql): stdin lines are read into a variable and string-compared — data, not a program",
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "mariadb")}: "envLineInSetScript (database.go), DB_CONNECTION identification (mariadb): stdin lines are read into a variable and string-compared — data, not a program",
+	{cmd: envLineInSetProbeCmd(fixtureSharedEnv, "DB_CONNECTION"), stdin: envValueFormsStdin("DB_CONNECTION", "sqlsrv")}:  "envLineInSetScript (database.go), DB_CONNECTION identification (sqlsrv): stdin lines are read into a variable and string-compared — data, not a program",
 }
 
 // simpleShape is an exact predicate for one metacharacter-free command shape.

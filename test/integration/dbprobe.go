@@ -72,7 +72,12 @@ func assertEnvIdentityFidelity(ctx context.Context, t *testing.T, c *bssh.Client
 	if err != nil {
 		t.Fatalf("%s: probe DB_CONNECTION in %s: %v", label, envPath, err)
 	}
-	if res.ExitCode != 0 {
+	switch res.ExitCode {
+	case 0:
+	case 2:
+		t.Fatalf("%s: probing DB_CONNECTION in %s failed with an I/O error (exit 2) — the file could not be read, no fidelity verdict",
+			label, envPath)
+	default:
 		t.Fatalf("%s: live DB_CONNECTION in %s is not one of the trusted connections %q (probe exit %d: %s) — the app connects elsewhere than berth believes",
 			label, envPath, conn.conns, res.ExitCode, envConnectionExitMeaning(res.ExitCode))
 	}
