@@ -58,7 +58,7 @@ func TestInlineValidators(t *testing.T) {
 	if validOSUser("") != nil {
 		t.Error("validOSUser rejected blank")
 	}
-	if validOSUser("onee-sync") != nil {
+	if validOSUser("app-deploy") != nil {
 		t.Error("validOSUser rejected a valid hyphenated name")
 	}
 	if validOSUser("Bad User") == nil {
