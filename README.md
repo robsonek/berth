@@ -832,11 +832,12 @@ scope):
 - **TLS** — HTTPS sites with a real (Let's Encrypt) certificate send HSTS
   (`max-age` one year) and use a modern TLS profile (TLS 1.2/1.3, strong ciphers,
   session tickets off); self-signed sites deliberately omit HSTS.
-- **Post-quantum key exchange** — both encrypted channels use a hybrid key
-  exchange (classical + ML-KEM), which protects recorded traffic against later
-  decryption by a quantum computer:
-  - berth's own SSH connections negotiate `mlkem768x25519-sha256`, which both
-    berth's SSH client and Debian 13's OpenSSH prefer;
+- **Post-quantum key exchange** — both encrypted channels prefer a hybrid key
+  exchange (classical + ML-KEM); a session that negotiates it is protected
+  against later decryption of recorded traffic by a quantum computer:
+  - berth's own SSH connections negotiate `mlkem768x25519-sha256` with
+    Debian 13's OpenSSH, since both ends prefer it (a server configured to
+    offer only classical algorithms gets a classical exchange);
   - HTTPS vhosts set no `ssl_ecdh_curve`, so nginx uses OpenSSL's default
     TLS 1.3 groups, which lead with `X25519MLKEM768` from OpenSSL 3.5 on.
     The `nginx` step requires the installed nginx to load OpenSSL 3.5 or

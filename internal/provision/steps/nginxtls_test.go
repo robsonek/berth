@@ -142,8 +142,10 @@ func TestNginxCheckReportsOldOpenSSLAsUnsatisfied(t *testing.T) {
 			if !strings.Contains(cr.Reason, tc.want) || !strings.Contains(cr.Reason, "X25519MLKEM768") {
 				t.Errorf("Reason %q must name the shortfall (%q) and the hybrid group", cr.Reason, tc.want)
 			}
-			if !strings.Contains(strings.Join(cr.Changes, "\n"), "OpenSSL 3.5+") {
-				t.Errorf("Changes must plan the OpenSSL requirement; got %v", cr.Changes)
+			// status --drift shows Changes, not Reason: the shortfall itself
+			// must be there, or it reads like any other nginx drift.
+			if len(cr.Changes) == 0 || !strings.HasPrefix(cr.Changes[0], "fix: ") || !strings.Contains(cr.Changes[0], tc.want) {
+				t.Errorf("Changes must lead with the observed shortfall (%q); got %v", tc.want, cr.Changes)
 			}
 		})
 	}

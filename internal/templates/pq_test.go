@@ -9,10 +9,24 @@ import (
 	"testing"
 )
 
-// reNginxDirective matches one nginx directive by name: its arguments up to
-// the terminating semicolon. Template actions ({{ … }}) count as arguments.
+// reNginxDirective matches one nginx directive by name wherever a directive
+// can start — at a line start or after `;`, `{` or `}`, so a second directive
+// on the same line is found too — and captures its arguments up to (not
+// including) the terminating semicolon, which stays available as the next
+// directive's boundary. Template actions ({{ … }}) count as arguments.
 func reNginxDirective(name string) *regexp.Regexp {
-	return regexp.MustCompile(`(?m)^[ \t]*` + name + `[ \t]+([^;]*);`)
+	return regexp.MustCompile(`(?m)(?:^|[;{}])[ \t]*` + name + `[ \t]+([^;]*)`)
+}
+
+func TestReNginxDirectiveFindsEveryDirective(t *testing.T) {
+	src := "    ssl_protocols TLSv1.2 TLSv1.3; ssl_ecdh_curve X25519;\nserver { ssl_ecdh_curve auto; }\n# ssl_ecdh_curve commented;\n"
+	got := reNginxDirective("ssl_ecdh_curve").FindAllStringSubmatch(src, -1)
+	if len(got) != 2 || strings.TrimSpace(got[0][1]) != "X25519" || strings.TrimSpace(got[1][1]) != "auto" {
+		t.Errorf("want [X25519 auto] (a comment is not a directive), got %q", got)
+	}
+	if p := reNginxDirective("ssl_protocols").FindAllStringSubmatch(src, -1); len(p) != 1 {
+		t.Errorf("want one ssl_protocols, got %q", p)
+	}
 }
 
 // pqSources returns every template source and every rendered golden, so the
@@ -52,12 +66,25 @@ var classicalGroups = map[string]bool{"X25519": true, "X448": true, "prime256v1"
 // hybridFirstWithFallback reports whether an ssl_ecdh_curve value keeps the
 // hybrid post-quantum key exchange: `auto` (OpenSSL's default list), or an
 // explicit list that leads with X25519MLKEM768 and still names a classical
-// group for clients without post-quantum support.
+// group for clients without post-quantum support. It reads OpenSSL 3.5's
+// group-list syntax: `:` separates groups, `/` separates preference tuples,
+// a `?` or `*` prefix marks a group optional or as a key share. A `-` prefix
+// removes a group from the list; a value using it is never accepted, since
+// it can take back the hybrid group the list named first.
 func hybridFirstWithFallback(value string) bool {
 	if value == "auto" {
 		return true
 	}
-	groups := strings.Split(value, ":")
+	var groups []string
+	for _, tuple := range strings.Split(value, "/") {
+		for _, g := range strings.Split(tuple, ":") {
+			g = strings.TrimSpace(g)
+			if strings.HasPrefix(g, "-") {
+				return false
+			}
+			groups = append(groups, strings.TrimLeft(g, "?*"))
+		}
+	}
 	if groups[0] != "X25519MLKEM768" {
 		return false
 	}
@@ -79,6 +106,10 @@ func TestHybridFirstWithFallback(t *testing.T) {
 		"X25519:X25519MLKEM768":                   false, // hybrid not preferred
 		"X25519MLKEM768":                          false, // no fallback for classical clients
 		"X25519MLKEM768:SecP256r1MLKEM768":        false,
+		"X25519MLKEM768:X25519:-X25519MLKEM768":   false, // the removal takes the hybrid group back
+		"X25519MLKEM768/X25519":                   true,  // hybrid tuple first, classical tuple second
+		"?*X25519MLKEM768 / ?*X25519:?secp256r1":  true,  // OpenSSL 3.5's default list, spelled out
+		"X25519/X25519MLKEM768":                   false, // classical tuple first
 		"{{ .Curves }}":                           false, // a template action is not a reviewed value
 		"X25519MLKEM768:X25519:{{ .MoreCurves }}": true,
 	} {
