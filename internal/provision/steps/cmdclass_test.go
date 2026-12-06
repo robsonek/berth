@@ -41,6 +41,16 @@ func TestClassifyCommandPolicy(t *testing.T) {
 		// The named exceptions, all evidence-backed (spec §4.2; certbot
 		// measured 2026-07, see its shape entry). Exact shapes.
 		{"nginx -t", cmdException},
+		// nginx.Check's OpenSSL-floor probe (nginxtls.go): the bare -V only.
+		// Any other nginx shape — a signal, a config path, -T, the lowercase
+		// -v — is not something Check issues.
+		{"nginx -V", cmdReadOnly},
+		{"nginx -v", cmdRejected},
+		{"nginx -T", cmdRejected},
+		{"nginx -V -t", cmdRejected},
+		{"nginx -V -c /tmp/x.conf", cmdRejected},
+		{"nginx -s reload", cmdRejected},
+		{"nginx", cmdRejected},
 		{"php-fpm8.4 -t", cmdException},
 		{"certbot certificates", cmdException},
 		// The verb grammar is part of the pin: a bare prefix match blessed
@@ -1169,6 +1179,13 @@ var simpleShapes = []simpleShape{
 	{verb: "fail2ban-client", allow: func(a []string) bool { return len(a) == 1 && a[0] == "-t" }, verdict: cmdReadOnly,
 		why: "pinned to the bare `fail2ban-client -t` (hardening.go)"},
 
+	// nginx -V prints the build information and exits before nginx opens a
+	// log or reads its config — no write. Pinned to the bare form nginx.Check
+	// issues (requireNginxOpenSSL, nginxtls.go); -t, which does write, is the
+	// exception entry below.
+	{verb: "nginx", allow: func(a []string) bool { return len(a) == 1 && a[0] == "-V" }, verdict: cmdReadOnly,
+		why: "pinned to the bare `nginx -V` (nginxtls.go) or the `nginx -t` exception"},
+
 	// The named exceptions: allowed, but they WRITE (spec §4.2; php-fpm's
 	// lives in classifySimple because its verb carries the version).
 	{verb: "nginx", allow: func(a []string) bool { return hasExact(a, "-t") && len(a) == 1 }, verdict: cmdException,
@@ -1493,6 +1510,11 @@ func classifySimple(cmd string) (cmdVerdict, string) {
 		}
 		return cmdRejected, "only `php-fpm<ver> -t` is allowed"
 	}
+	// A verb may have more than one entry when its shapes carry different
+	// verdicts (nginx: the read-only -V, the writing -t); the first entry
+	// whose predicate allows the arguments wins, and a verb none of its
+	// entries allow is rejected with the first entry's note.
+	known, why := false, ""
 	for _, sh := range simpleShapes {
 		if sh.verb != verb {
 			continue
@@ -1500,7 +1522,12 @@ func classifySimple(cmd string) (cmdVerdict, string) {
 		if sh.allow(args) {
 			return sh.verdict, sh.why
 		}
-		return cmdRejected, verb + " in a shape the tables do not allow" + suffix(sh.why)
+		if !known {
+			known, why = true, sh.why
+		}
+	}
+	if known {
+		return cmdRejected, verb + " in a shape the tables do not allow" + suffix(why)
 	}
 	return cmdRejected, "unknown verb: " + verb
 }

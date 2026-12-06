@@ -61,6 +61,7 @@ func gzipOff() *config.Server {
 // debian-source host EXCEPT the gzip drop-in and the reload stamp.
 func stubNginxCheckConverged(f *bssh.FakeRunner) {
 	f.On("dpkg -s nginx", bssh.Result{ExitCode: 0, Stdout: "Status: install ok installed\n"})
+	stubNginxOpenSSLOK(f)
 	f.On("systemctl is-active nginx", bssh.Result{ExitCode: 0})
 	f.On("systemctl is-enabled nginx", bssh.Result{ExitCode: 0})
 	stubDefaultsAbsent(f)

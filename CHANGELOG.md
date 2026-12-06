@@ -3,6 +3,22 @@
 Notable changes to berth. Older releases are documented on the
 [GitHub Releases](https://github.com/robsonek/berth/releases) page.
 
+## [Unreleased]
+
+### Security
+
+- **nginx must load OpenSSL 3.5 or newer, which keeps TLS key exchange
+  post-quantum.** berth's HTTPS vhosts set no `ssl_ecdh_curve`, so nginx uses
+  OpenSSL's default TLS 1.3 groups — and from OpenSSL 3.5 that list leads with
+  the hybrid post-quantum `X25519MLKEM768`, which protects recorded traffic
+  against later decryption by a quantum computer. The `nginx` step now checks
+  the OpenSSL the installed nginx loads (`nginx -V`): an older one is reported
+  as drift, and after installing nginx the step refuses to start or reload
+  one that still falls short (`--force` does not bypass it). Debian 13 ships
+  OpenSSL 3.5 and both nginx sources berth installs link it, so a supported
+  host sees no change. The README's security section now describes the
+  post-quantum posture of berth's SSH and TLS channels.
+
 ## [1.2.4] — 2026-11-22
 
 ### Added

@@ -655,6 +655,16 @@ func (r *recordingRunner) answer(cmd string, stdin []byte) (bssh.Result, bool) {
 	// writes; a host without the package answers the way a shell does — exit
 	// 127, which the Check reads as "ufw not installed". The production
 	// spelling carries the LC_ALL=C pin, which answer() strips above.
+	// nginx.Check PARSES the build information nginx -V prints on stderr
+	// (requireNginxOpenSSL, nginxtls.go) and probes it only once dpkg reports
+	// the package installed. Profiles with nginx answer the Debian 13 shape —
+	// OpenSSL 3.5 at run time; without the package the shell answers 127.
+	case cmd == nginxBuildInfoCmd:
+		if _, ok := r.h.packages["nginx"]; !ok {
+			return bssh.Result{ExitCode: 127, Stderr: "sh: 1: nginx: not found"}, true
+		}
+		return bssh.Result{Stderr: nginxBuildInfo35}, true
+
 	case cmd == "ufw status":
 		if _, ok := r.h.packages["ufw"]; !ok {
 			return bssh.Result{ExitCode: 127, Stderr: "sh: 1: ufw: not found"}, true
