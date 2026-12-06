@@ -25,6 +25,26 @@ if [ -z "$(printf '%s' "$body" | tr -d '[:space:]')" ]; then
   exit 1
 fi
 
+# CHANGELOG.md is hard-wrapped for the editor, but GitHub renders a release
+# body like a comment: every newline is a line break. Join each paragraph's
+# and list item's wrapped lines into one line so the page reflows. Headings,
+# list items, table rows, block quotes and rules start a new line; blank
+# lines end one; fenced code blocks pass through untouched.
+body=$(printf '%s\n' "$body" | awk '
+  function flush() { if (cur != "") print cur; cur = "" }
+  /^[[:space:]]*(```|~~~)/ { flush(); print; fence = !fence; next }
+  fence { print; next }
+  /^[[:space:]]*$/ { flush(); print; next }
+  /^[[:space:]]*(#|\||---)/ { flush(); print; next }
+  /^[[:space:]]*(>|[-*+][[:space:]]|[0-9]+\.[[:space:]])/ { flush(); cur = $0; next }
+  {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    cur = (cur == "") ? line : cur " " line
+  }
+  END { flush() }
+')
+
 printf '%s\n' "$body"
 
 prev=$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)
