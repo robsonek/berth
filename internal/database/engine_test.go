@@ -1,6 +1,9 @@
 package database
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Only an engine whose server package is an unversioned, default-major
 // metapackage may be installed with --no-upgrade: PGDG's postgresql would
@@ -11,5 +14,29 @@ func TestServerPackageTracksMajor(t *testing.T) {
 	}
 	if (MariaDB{}).ServerPackageTracksMajor() {
 		t.Error("mariadb: mariadb-server follows the series pinned by the repo URI")
+	}
+}
+
+// EnvConnections is what an existing shared/.env may carry as DB_CONNECTION:
+// MariaDB accepts Laravel's dedicated mariadb connection (seeded since
+// v1.4.0) and the mysql one older seeds wrote — both reach the same server —
+// while Postgres accepts pgsql only. The first entry must be the connection
+// EnvConnection seeds, or a fresh seed would be refused on the next run.
+func TestEnvConnectionsAcceptTheSeedFirst(t *testing.T) {
+	want := map[string][]string{
+		"mariadb":  {"mariadb", "mysql"},
+		"postgres": {"pgsql"},
+	}
+	if len(registry) != len(want) {
+		t.Fatalf("registered engines = %d, want %d (pin the new engine here)", len(registry), len(want))
+	}
+	for name, eng := range registry {
+		got := eng.EnvConnections()
+		if strings.Join(got, ",") != strings.Join(want[name], ",") {
+			t.Errorf("%s: EnvConnections = %q, want %q", name, got, want[name])
+		}
+		if driver, _, _, _ := eng.EnvConnection(); len(got) == 0 || got[0] != driver {
+			t.Errorf("%s: EnvConnections()[0] = %q, want the seeded %q first", name, got, driver)
+		}
 	}
 }

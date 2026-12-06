@@ -31,6 +31,10 @@ type Engine interface {
 	// app role cannot use the socket — peer auth maps to the OS user name, not the
 	// role name).
 	EnvConnection() (driver, host, port, socket string)
+	// EnvConnections lists every DB_CONNECTION value an existing shared/.env
+	// may carry for this engine, the one EnvConnection seeds first. A value
+	// outside the list means the app talks to another engine.
+	EnvConnections() []string
 	// EnsureDatabase creates the application database if absent (idempotent).
 	EnsureDatabase(ctx context.Context, r bssh.Runner, name string) error
 	// EnsureUser creates the application user/role (or re-syncs its password) and
