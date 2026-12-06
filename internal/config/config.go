@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -34,6 +35,11 @@ type Nginx struct {
 	// manage gzip (the drop-in is removed, stock nginx.conf behaviour stays:
 	// Debian's package enables gzip for text/html, nginx.org's does not).
 	Gzip *bool `mapstructure:"gzip" yaml:"gzip,omitempty"`
+	// RejectUnknownHosts adds a catch-all default server that refuses a
+	// request whose Host/SNI names no configured site domain or alias,
+	// without presenting any certificate. Plain bool, default false = no
+	// default_server (nginx falls through to its first vhost, as before).
+	RejectUnknownHosts bool `mapstructure:"reject_unknown_hosts" yaml:"reject_unknown_hosts,omitempty"`
 }
 
 // GzipEnabled reports whether berth writes its conf.d gzip drop-in: unset
@@ -727,6 +733,69 @@ type Site struct {
 	Queue          *QueueConfig `mapstructure:"queue" yaml:"queue,omitempty"`
 	Daemons        []Daemon     `mapstructure:"daemons" yaml:"daemons,omitempty"`
 	Workers        string       `mapstructure:"workers" yaml:"workers,omitempty"` // dormant | running; empty = inherit server default
+	Aliases        []SiteAlias  `mapstructure:"aliases" yaml:"aliases,omitempty"` // extra hostnames served by this site, one certificate per group
+}
+
+// SiteAlias is one alias group of a site: extra hostnames served by the same
+// deploy path, OS user, FPM pool and database, with a certificate and server
+// blocks of their own (never shared with another group or the site domain).
+// SSLMode "" inherits the site's mode; it may be set only on an SSL site.
+type SiteAlias struct {
+	Names   []string `mapstructure:"names" yaml:"names"`
+	SSLMode string   `mapstructure:"ssl_mode" yaml:"ssl_mode,omitempty"` // letsencrypt | selfsigned; empty = the site's ssl_mode
+}
+
+// Key is the group's identity, its FIRST name: it names the certbot lineage,
+// the ACME webroot and the self-signed dir. FROZEN (TestDerivationsAreFrozen):
+// later binaries read these paths back in the orphan sweep. Reordering names
+// therefore re-keys the group (a new lineage, the old one swept). Empty for a
+// group without names, which validation refuses.
+func (a SiteAlias) Key() string {
+	if len(a.Names) == 0 {
+		return ""
+	}
+	return a.Names[0]
+}
+
+// MaxAliasNameLen bounds one alias name. nginx keeps exact server names in a
+// hash whose buckets are server_names_hash_bucket_size bytes, by default the
+// CPU cache line (64 on x86_64); berth does not manage that directive, since
+// managing it would change every host. An entry takes 8 (value pointer) +
+// align(len+2, 8) bytes, and a bucket also needs an 8-byte terminator, so
+// 46 characters fill 8+48+8 = 64 bytes exactly and 47 need 72: `nginx -t`
+// then fails with "could not build server_names_hash". Site domains keep
+// their own, older 77-character cap.
+const MaxAliasNameLen = 46
+
+// MaxAliasNames bounds the names in one alias group: Let's Encrypt issues at
+// most 100 names per certificate, and each group is one certificate.
+const MaxAliasNames = 100
+
+// CertUnit is one certificate a site serves: the site's own domain (the
+// primary unit, Alias false) or one alias group. Key names the certificate
+// on the host (UnitCertDir, certbot's --cert-name); Mode is the effective
+// cert mode.
+type CertUnit struct {
+	Key   string
+	Names []string
+	Mode  string
+	Alias bool
+}
+
+// CertUnits lists a site's certificates: the primary first, then one unit
+// per alias group in config order. A group without ssl_mode takes the site's
+// CertMode(). A site without aliases has exactly its primary unit.
+func (st Site) CertUnits() []CertUnit {
+	units := make([]CertUnit, 0, 1+len(st.Aliases))
+	units = append(units, CertUnit{Key: st.Domain, Names: []string{st.Domain}, Mode: st.CertMode()})
+	for _, a := range st.Aliases {
+		mode := a.SSLMode
+		if mode == "" {
+			mode = st.CertMode()
+		}
+		units = append(units, CertUnit{Key: a.Key(), Names: slices.Clone(a.Names), Mode: mode, Alias: true})
+	}
+	return units
 }
 
 // CertMode returns the certificate mode for a site, defaulting to "letsencrypt".
@@ -873,15 +942,21 @@ func ValkeyQueueInstanceUnit(domain string) string {
 	return "berth-valkey-" + PoolName(domain) + "-queue.service"
 }
 
-// AnyLetsEncrypt reports whether any site will hold a Let's Encrypt
-// certificate — the only cert mode that uses certbot, and therefore what
-// decides whether the certbot renewal timer is a required unit. The equality
-// against "letsencrypt" is EXACT rather than `!= "selfsigned"` so a future
-// third cert mode does not silently claim it needs certbot.
+// AnyLetsEncrypt reports whether any SSL site will hold a Let's Encrypt
+// certificate, for its own domain or for an alias group — the only cert mode
+// that uses certbot, and therefore what decides whether the certbot renewal
+// timer is a required unit. The equality against "letsencrypt" is EXACT
+// rather than `!= "selfsigned"` so a future third cert mode does not silently
+// claim it needs certbot.
 func AnyLetsEncrypt(s *Server) bool {
 	for _, site := range s.Sites {
-		if site.SSL && site.CertMode() == "letsencrypt" {
-			return true
+		if !site.SSL {
+			continue
+		}
+		for _, u := range site.CertUnits() {
+			if u.Mode == "letsencrypt" {
+				return true
+			}
 		}
 	}
 	return false
@@ -894,12 +969,17 @@ const (
 	LetsEncryptLiveBase = "/etc/letsencrypt/live"
 )
 
-// CertDir is the directory holding a site's certificate material.
-func CertDir(site Site) string {
-	if site.CertMode() == "selfsigned" {
-		return SelfSignedCertBase + "/" + site.Domain
+// CertDir is the directory holding a site's own certificate material (its
+// primary cert unit).
+func CertDir(site Site) string { return UnitCertDir(site.CertUnits()[0]) }
+
+// UnitCertDir is the directory holding one cert unit's material, named by
+// the unit's key under the root its mode selects.
+func UnitCertDir(u CertUnit) string {
+	if u.Mode == "selfsigned" {
+		return SelfSignedCertBase + "/" + u.Key
 	}
-	return LetsEncryptLiveBase + "/" + site.Domain
+	return LetsEncryptLiveBase + "/" + u.Key
 }
 
 // FROZEN FOREVER: the on-host name prefixes below root every per-site socket

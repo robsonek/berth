@@ -53,7 +53,7 @@ func assertGzipResponses(ctx context.Context, t *testing.T, c *bssh.Client, srv 
 			// Offer gzip explicitly: Go's transport then neither adds its own
 			// Accept-Encoding nor decodes transparently, so the wire encoding
 			// is observable.
-			resp, err := tenantGET(ctx, srv, site, useHTTPS, insecureTLS, leaf, http.Header{"Accept-Encoding": {"gzip"}})
+			resp, err := tenantGET(ctx, srv, site.Domain, useHTTPS, insecureTLS, leaf, http.Header{"Accept-Encoding": {"gzip"}})
 			if err != nil {
 				t.Errorf("%s: GET /%s with Accept-Encoding gzip: %v", site.Domain, leaf, err)
 				return
@@ -87,7 +87,7 @@ func assertGzipResponses(ctx context.Context, t *testing.T, c *bssh.Client, srv 
 			t.Logf("%s: gzip probe: %d bytes on the wire for %d bytes of text/html", site.Domain, len(raw), len(want))
 
 			// A client that refuses compression must get the identity body.
-			resp, err = tenantGET(ctx, srv, site, useHTTPS, insecureTLS, leaf, http.Header{"Accept-Encoding": {"identity"}})
+			resp, err = tenantGET(ctx, srv, site.Domain, useHTTPS, insecureTLS, leaf, http.Header{"Accept-Encoding": {"identity"}})
 			if err != nil {
 				t.Errorf("%s: GET /%s with Accept-Encoding identity: %v", site.Domain, leaf, err)
 				return

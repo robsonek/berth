@@ -1,7 +1,7 @@
 server {
     listen 80;
     listen [::]:80;
-    server_name {{ .Domain }};
+    server_name {{ .ServerNames }};
     root {{ .DeployPath }}/current/public;
     index index.php;
 

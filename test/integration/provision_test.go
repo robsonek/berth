@@ -38,7 +38,13 @@ import (
 //   - HTTP GET / returns a response (502 is acceptable pre-deploy: no app yet)
 //   - every site answers a staged tenant-unique PHP probe through its own Host
 //     header (and SNI over TLS) — the per-site routing and pool proof
-//   - self-signed cert present + valid beyond the renew window (when configured)
+//   - every alias name answers the same probe of its site, over HTTPS with a
+//     certificate valid for that name whenever its group holds one
+//   - with nginx.reject_unknown_hosts, an unknown or missing Host on :80 gets
+//     its connection closed and an unknown or missing SNI on :443 is refused
+//     without a certificate
+//   - self-signed certs (sites and alias groups) present + valid beyond the
+//     renew window (when configured)
 func TestProvisionFreshDebian13(t *testing.T) {
 	cfgPath := os.Getenv("BERTH_TEST_SERVER")
 	if cfgPath == "" {
@@ -114,12 +120,21 @@ func TestProvisionFreshDebian13(t *testing.T) {
 		assertExitZero(ctx, t, client, "mariadb socket",
 			`sudo mariadb --protocol=socket -e 'SELECT 1'`)
 	}
-	assertHTTPServes(t, "http://"+net.JoinHostPort(srv.Host, "80")+"/", false)
+	if srv.Nginx.RejectUnknownHosts && !namedByConfig(srv, srv.Host) {
+		// The catch-all refuses a request naming no configured host, and a
+		// probe by the config's host is exactly that when the host is an
+		// address or a name no site serves: assertUnknownHostRefused asserts
+		// the refusal below, and the per-site and alias probes prove every
+		// configured name is served through the same address.
+		t.Logf("bare-host probes skipped: reject_unknown_hosts refuses %s, which names no site", srv.Host)
+	} else {
+		assertHTTPServes(t, "http://"+net.JoinHostPort(srv.Host, "80")+"/", false)
 
-	// When TLS was actually provisioned, the site must answer over HTTPS too.
-	if !skipSSL && anySiteSSL(srv) {
-		assertHTTPServes(t, "https://"+net.JoinHostPort(srv.Host, "443")+"/",
-			insecureHTTPSProbes(anySiteSelfSigned(srv), sslExplicit, sslStaging))
+		// When TLS was actually provisioned, the site must answer over HTTPS too.
+		if !skipSSL && anySiteSSL(srv) {
+			assertHTTPServes(t, "https://"+net.JoinHostPort(srv.Host, "443")+"/",
+				insecureHTTPSProbes(anySiteSelfSigned(srv), sslExplicit, sslStaging))
+		}
 	}
 
 	// Self-signed certs are asserted directly on disk (no public CA to validate).
@@ -135,15 +150,20 @@ func TestProvisionFreshDebian13(t *testing.T) {
 	defer invCancel()
 
 	// Per-site tenant probes: the global HTTP/HTTPS probes above never see sites
-	// 2..n (berth writes no default_server, so nginx answers with the FIRST vhost
-	// for any unmatched name). Stage a tenant-unique PHP marker per site and
-	// demand it back through the host address with the site's own Host header
-	// (and SNI over TLS) — HTTPS eligibility comes from the on-host cert state,
-	// per site, see siteHTTPSProbe.
+	// 2..n (without reject_unknown_hosts berth writes no default_server, so nginx
+	// answers with the FIRST vhost for any unmatched name). Stage a tenant-unique
+	// PHP marker per site and demand it back through the host address with the
+	// site's own Host header (and SNI over TLS) — HTTPS eligibility comes from
+	// the on-host cert state, per site, see siteHTTPSProbe. Every alias name
+	// must answer the same site's marker (per group: its own cert state and
+	// trust, see unitHTTPSProbe), and with reject_unknown_hosts every other
+	// name must be refused at nginx.
 	for _, site := range srv.Sites {
 		useHTTPS, insecureTLS := siteHTTPSProbe(invCtx, t, client, site, sslExplicit)
 		assertSiteServesOwnContent(invCtx, t, client, srv, site, useHTTPS, insecureTLS)
+		assertAliasesServeSiteContent(invCtx, t, client, srv, site, skipSSL, sslExplicit)
 	}
+	assertUnknownHostRefused(invCtx, t, srv)
 	assertGzipResponses(invCtx, t, client, srv, sslExplicit)
 	assertComposerAutoUpdate(invCtx, t, client, srv)
 
@@ -185,7 +205,7 @@ func TestProvisionFreshDebian13(t *testing.T) {
 	// --drift` (the same collection path) must read it as clean — and before
 	// the restore drill, which diverges live state on purpose. No session
 	// lock is held here: every pass above released its own.
-	assertStatus(t, cfgPath, skipSSL, sslStaging)
+	assertStatus(t, cfgPath, srv, skipSSL, sslStaging)
 
 	// LAST on purpose: the restore drill deliberately diverges live state
 	// (fresh shared/.env secrets) and re-runs the pipeline to prove the
@@ -223,13 +243,19 @@ func anySiteSSL(srv *config.Server) bool {
 	return false
 }
 
-// anySiteSelfSigned reports whether any site uses a self-signed certificate
-// (CertMode "selfsigned"), which needs no DNS/ACME and so can be exercised in
-// the gate by default.
+// anySiteSelfSigned reports whether any SSL site holds a self-signed
+// certificate — for its own domain or for an alias group (a cert unit whose
+// effective mode is "selfsigned") — which needs no DNS/ACME and so can be
+// exercised in the gate by default.
 func anySiteSelfSigned(srv *config.Server) bool {
 	for _, site := range srv.Sites {
-		if site.SSL && site.CertMode() == "selfsigned" {
-			return true
+		if !site.SSL {
+			continue
+		}
+		for _, u := range site.CertUnits() {
+			if u.Mode == "selfsigned" {
+				return true
+			}
 		}
 	}
 	return false
@@ -273,22 +299,28 @@ func assertServicesActive(ctx context.Context, t *testing.T, c *bssh.Client, srv
 	}
 }
 
-// assertSelfSignedCert verifies each self-signed site has a berth-managed
-// certificate under /etc/ssl/berth/<domain> (site.go certDir) that is valid
-// beyond the renewal window — the same condition the tls step's certStatus uses,
-// so a re-run's tls.Check stays satisfied.
+// assertSelfSignedCert verifies each self-signed cert unit — a site's own
+// domain or an alias group — has a berth-managed certificate under
+// /etc/ssl/berth/<key> (config.UnitCertDir) that is valid beyond the renewal
+// window — the same condition the tls step's certStatus uses, so a re-run's
+// tls.Check stays satisfied.
 func assertSelfSignedCert(ctx context.Context, t *testing.T, c *bssh.Client, srv *config.Server) {
 	t.Helper()
 	const renewWindowSecs = 30 * 24 * 60 * 60 // mirror steps.certRenewWindow (30 days)
 	for _, site := range srv.Sites {
-		if !site.SSL || site.CertMode() != "selfsigned" {
+		if !site.SSL {
 			continue
 		}
-		fullchain := "/etc/ssl/berth/" + site.Domain + "/fullchain.pem"
-		assertExitZero(ctx, t, c, "self-signed cert present "+site.Domain,
-			"test -e "+fullchain)
-		assertExitZero(ctx, t, c, "self-signed cert valid "+site.Domain,
-			fmt.Sprintf("openssl x509 -checkend %d -noout -in %s", renewWindowSecs, fullchain))
+		for _, u := range site.CertUnits() {
+			if u.Mode != "selfsigned" {
+				continue
+			}
+			fullchain := config.UnitCertDir(u) + "/fullchain.pem"
+			assertExitZero(ctx, t, c, "self-signed cert present "+u.Key,
+				"test -e "+fullchain)
+			assertExitZero(ctx, t, c, "self-signed cert valid "+u.Key,
+				fmt.Sprintf("openssl x509 -checkend %d -noout -in %s", renewWindowSecs, fullchain))
+		}
 	}
 }
 

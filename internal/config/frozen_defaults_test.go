@@ -105,6 +105,47 @@ sites:
 	if s.Apt.UpstreamUpdates != "" {
 		t.Errorf("apt.upstream_updates must stay empty after Load (zero value = auto); got %q", s.Apt.UpstreamUpdates)
 	}
+	// Site aliases and the catch-all default server are opt-in: unset means
+	// one hostname per site and no default_server, exactly as before.
+	if s.Nginx.RejectUnknownHosts {
+		t.Error("nginx.reject_unknown_hosts must stay false after Load (zero value = no catch-all default server)")
+	}
+	if s.Sites[0].Aliases != nil {
+		t.Errorf("sites[].aliases must stay nil after Load; got %+v", s.Sites[0].Aliases)
+	}
+}
+
+// TestLoadParsesAliases: both new keys bind through their mapstructure tags.
+func TestLoadParsesAliases(t *testing.T) {
+	s, err := Load(writeTmpConfig(t, `id: aliases-load
+requires_berth: v1.0.0
+host: 203.0.113.10
+php:
+  version: "8.5"
+nginx:
+  reject_unknown_hosts: true
+database:
+  engine: mariadb
+sites:
+  - domain: app.example.com
+    deploy_path: /var/www/app
+    ssl: true
+    ssl_email: ops@example.com
+    database: {name: myapp, user: myapp}
+    aliases:
+      - names: [shop.example.net, www.shop.example.net]
+        ssl_mode: selfsigned
+`))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !s.Nginx.RejectUnknownHosts {
+		t.Error("nginx.reject_unknown_hosts: true did not bind")
+	}
+	a := s.Sites[0].Aliases
+	if len(a) != 1 || len(a[0].Names) != 2 || a[0].Names[0] != "shop.example.net" || a[0].Names[1] != "www.shop.example.net" || a[0].SSLMode != "selfsigned" {
+		t.Fatalf("sites[0].aliases decoded wrong: %+v", a)
+	}
 }
 
 // nginx.gzip gates the conf.d gzip drop-in (compression of dynamic HTML/JSON

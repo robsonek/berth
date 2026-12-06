@@ -211,7 +211,8 @@ func driftCell(d *status.DriftReport) string {
 
 // certCell must keep "this server declares no TLS" and "a TLS site has NO
 // certificate" apart: the first is fine, the second is a broken site, and
-// rendering both as "none" hides the one that matters.
+// rendering both as "none" hides the one that matters. An alias group's
+// certificate counts exactly like a site's own.
 func certCell(h status.HostStatus) string {
 	// Initialisation is tracked by a separate boolean, NOT a -1 sentinel: an
 	// expired certificate has a genuinely negative DaysLeft, and a sentinel
@@ -219,18 +220,24 @@ func certCell(h status.HostStatus) string {
 	// expired minimum — rendering an expired certificate as "min 60d".
 	minDays, haveMin := 0, false
 	declared, missing := 0, 0
-	for _, s := range h.Sites {
-		if s.Cert.Mode == "" {
-			continue // site does not declare TLS at all
+	count := func(c status.CertStatus) {
+		if c.Mode == "" {
+			return // no TLS declared for this site (or its groups) at all
 		}
 		declared++
-		if s.Cert.DaysLeft == nil {
+		if c.DaysLeft == nil {
 			missing++
-			continue
+			return
 		}
-		if !haveMin || *s.Cert.DaysLeft < minDays {
-			minDays = *s.Cert.DaysLeft
+		if !haveMin || *c.DaysLeft < minDays {
+			minDays = *c.DaysLeft
 			haveMin = true
+		}
+	}
+	for _, s := range h.Sites {
+		count(s.Cert)
+		for _, a := range s.Aliases {
+			count(a.Cert)
 		}
 	}
 	switch {

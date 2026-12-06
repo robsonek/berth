@@ -1,6 +1,7 @@
 package steps
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -99,8 +100,9 @@ type siteFile struct {
 
 // managedSiteFiles returns every config file the site step owns for every site,
 // in render order. Both Check (content-hash drift) and Apply (WriteFile) use
-// this list so they stay in lock-step. The nginx block is cert-aware (HTTPS once
-// a certificate is installed) so a re-run does not revert the TLS 443 block.
+// this list so they stay in lock-step. The vhost is cert-aware per cert unit
+// (a unit's HTTPS blocks once its certificate is installed) so a re-run does
+// not revert the tls step's 443 blocks.
 func managedSiteFiles(ctx context.Context, r bssh.Runner, s *config.Server) ([]siteFile, error) {
 	var files []siteFile
 	for _, site := range s.Sites {
@@ -180,6 +182,18 @@ func managedSiteFiles(ctx context.Context, r bssh.Runner, s *config.Server) ([]s
 	} else {
 		files = append(files, siteFile{path: cloudflareConfPath, remove: true})
 	}
+	// The catch-all default server: present while nginx.reject_unknown_hosts
+	// is on; otherwise a remove entry drift-cleans a lingering berth-managed
+	// copy (marker-guarded: a foreign conf.d file is never touched).
+	if s.Nginx.RejectUnknownHosts {
+		ds, err := renderDefaultServer(s)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, siteFile{path: nginxDefaultServerPath, content: ds})
+	} else {
+		files = append(files, siteFile{path: nginxDefaultServerPath, remove: true})
+	}
 	return files, nil
 }
 
@@ -194,57 +208,120 @@ func selfSignedCertDir(domain string) string { return selfSignedCertBase + "/" +
 // a berth-managed dir for self-signed certs. Single-sourced in config.
 func certDir(site config.Site) string { return config.CertDir(site) }
 
-func certFullchainPath(site config.Site) string { return certDir(site) + "/fullchain.pem" }
-func certKeyPath(site config.Site) string       { return certDir(site) + "/privkey.pem" }
+// certFullchainPath / certKeyPath are the site's own (primary unit's) TLS
+// material; unitFullchainPath / unitKeyPath are any cert unit's — the primary
+// or an alias group — under the dir its effective mode selects.
+func certFullchainPath(site config.Site) string { return unitFullchainPath(site.CertUnits()[0]) }
+func certKeyPath(site config.Site) string       { return unitKeyPath(site.CertUnits()[0]) }
 
-// certInstalled reports whether the site's certificate file is present yet (used
-// to decide whether the nginx block should be HTTPS).
-func certInstalled(ctx context.Context, r bssh.Runner, site config.Site) (bool, error) {
-	return fileExists(ctx, r, certFullchainPath(site))
+func unitFullchainPath(u config.CertUnit) string { return config.UnitCertDir(u) + "/fullchain.pem" }
+func unitKeyPath(u config.CertUnit) string       { return config.UnitCertDir(u) + "/privkey.pem" }
+
+// nginxDefaultServerPath is the catch-all default server written while
+// nginx.reject_unknown_hosts is on. The site step owns it (beside
+// berth-cloudflare.conf) because it also decides which listener carries the
+// QUIC `reuseport` flag: moving that flag from a vhost to the catch-all is one
+// write set validated by one nginx -t. conf.d/*.conf is included before
+// sites-enabled/* for both nginx sources, so this block is parsed before every
+// vhost.
+const nginxDefaultServerPath = "/etc/nginx/conf.d/berth-default-server.conf"
+
+// defaultServerChange is the site step's plan line for writing the catch-all.
+const defaultServerChange = "write the catch-all default server (nginx.reject_unknown_hosts)"
+
+// defaultServerData is the catch-all's render input. internal/templates
+// renders its goldens from a test-local mirror (defaultServerData in
+// templates_test.go): keep the two in step.
+type defaultServerData struct{ QUIC bool }
+
+// renderDefaultServer renders the catch-all. With any HTTP/3 site it carries
+// the QUIC listeners and is then the one listener on that socket with
+// `reuseport` (nginxRenderData drops it from every vhost while the knob is on).
+func renderDefaultServer(s *config.Server) ([]byte, error) {
+	return templates.Render("nginx_default_server.conf.tmpl", defaultServerData{QUIC: anySiteHTTP3(s)})
 }
 
-// renderSiteNginx renders the HTTPS (443) server block when the site uses SSL and
-// a certificate is already installed, otherwise the HTTP-only block — so the ACME
-// webroot challenge can complete on the first issuance, and subsequent runs keep
-// the HTTPS block in place rather than reverting it.
+// renderSiteNginx renders a site's whole vhost file, cert-aware per cert unit:
+// a unit's HTTPS blocks once its certificate is installed, otherwise its
+// HTTP-only block — so the ACME webroot challenge can complete on the first
+// issuance, and later runs keep the HTTPS blocks rather than reverting them.
 func renderSiteNginx(ctx context.Context, r bssh.Runner, s *config.Server, site config.Site) ([]byte, error) {
-	if site.SSL {
-		has, err := certInstalled(ctx, r, site)
+	return renderSiteNginxWith(s, site, func(u config.CertUnit) (bool, error) {
+		return fileExists(ctx, r, unitFullchainPath(u))
+	})
+}
+
+// renderSiteNginxWith composes a site's vhost file from its cert units in
+// CertUnits order: the primary's blocks first via Render (so the file's one
+// managed marker leads it), then each alias group's via RenderFragment, joined
+// by a blank line. A unit gets the HTTPS template iff the site uses SSL and
+// ready(u) reports its certificate installed; ready is never called for a
+// non-SSL site. The site step and the tls swap both render through here and
+// differ only in ready, which keeps the file byte-identical when a site re-run
+// follows a swap. A site without aliases renders exactly its primary unit.
+func renderSiteNginxWith(s *config.Server, site config.Site, ready func(config.CertUnit) (bool, error)) ([]byte, error) {
+	var blocks [][]byte
+	for i, u := range site.CertUnits() {
+		name := "nginx_http.conf.tmpl"
+		if site.SSL {
+			ok, err := ready(u)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				name = "nginx_https.conf.tmpl"
+			}
+		}
+		render := templates.RenderFragment
+		if i == 0 {
+			render = templates.Render
+		}
+		b, err := render(name, nginxRenderData(s, site, u))
 		if err != nil {
 			return nil, err
 		}
-		if has {
-			return renderNginxHTTPS(s, site)
-		}
+		blocks = append(blocks, b)
 	}
-	return renderNginxHTTP(s, site)
+	return bytes.Join(blocks, []byte("\n")), nil
 }
 
-// nginxData is the render input for both nginx server-block templates. Socket is
-// the site's own PHP-FPM socket so each domain proxies to its own pool/user;
-// CertPath/KeyPath point at the site's TLS material (LE or self-signed). HTTP3
-// adds the QUIC listeners + Alt-Svc; QUICReuseport marks the one site that owns
-// the `reuseport` flag on the shared :443 QUIC socket. HSTS is set only for
-// real (non-self-signed) certificates to avoid bricking a domain in browsers.
+// nginxData is the render input for both nginx server-block templates; one
+// value renders one cert unit's blocks. ServerNames is the server_name value
+// (the unit's names joined by one space). Socket is the site's own PHP-FPM
+// socket so each domain proxies to its own pool/user; ACMEWebroot and
+// CertPath/KeyPath are the unit's own (LE or self-signed). HTTP3 adds the QUIC
+// listeners + Alt-Svc; QUICReuseport marks the one block that owns the
+// `reuseport` flag on the shared :443 QUIC socket. HSTS is set only for real
+// (non-self-signed) certificates to avoid bricking a domain in browsers.
 // BodyMax becomes client_max_body_size; like HSTS it derives purely from static
 // config (tuning.php_upload_max + headroom), so site re-render and tls swap stay
 // byte-identical.
 type nginxData struct {
-	Domain, DeployPath, ACMEWebroot, Socket, CertPath, KeyPath, BodyMax string
-	HTTP3, QUICReuseport, HSTS, CloudflareOnly                          bool
+	ServerNames, DeployPath, ACMEWebroot, Socket, CertPath, KeyPath, BodyMax string
+	HTTP3, QUICReuseport, HSTS, CloudflareOnly                               bool
 }
 
-func nginxRenderData(s *config.Server, site config.Site) nginxData {
+// nginxRenderData derives one cert unit's render input. Everything but the
+// names, the ACME webroot, the certificate paths and HSTS is the site's: an
+// alias group shares the deploy path, FPM socket, http3, cloudflare_only and
+// body cap.
+func nginxRenderData(s *config.Server, site config.Site, u config.CertUnit) nginxData {
 	return nginxData{
-		Domain: site.Domain, DeployPath: site.DeployPath,
-		ACMEWebroot: acmeWebroot(site.Domain), Socket: fpmSocket(site.Domain),
-		CertPath: certFullchainPath(site), KeyPath: certKeyPath(site),
-		HTTP3:         site.HTTP3,
-		QUICReuseport: site.HTTP3 && quicReuseportOwner(s) == site.Domain,
-		// HSTS is derived purely from static config (SSL + cert mode), never cert
-		// presence, so site re-render and tls swap stay byte-identical. Self-signed
-		// is excluded: pinning a browser to an untrusted cert would brick the site.
-		HSTS: site.SSL && site.CertMode() != "selfsigned",
+		ServerNames: strings.Join(u.Names, " "), DeployPath: site.DeployPath,
+		ACMEWebroot: acmeWebroot(u.Key), Socket: fpmSocket(site.Domain),
+		CertPath: unitFullchainPath(u), KeyPath: unitKeyPath(u),
+		HTTP3: site.HTTP3,
+		// reuseport: on the primary blocks of the alphabetically first HTTP/3
+		// site (quicReuseportOwner). With reject_unknown_hosts on, the catch-all
+		// (parsed before every vhost) carries it instead and no vhost does.
+		// Alias blocks never do: they follow their site's primary blocks in the
+		// same file, and a config where no listener has it is still valid.
+		QUICReuseport: !u.Alias && site.HTTP3 && !s.Nginx.RejectUnknownHosts && quicReuseportOwner(s) == site.Domain,
+		// HSTS is derived purely from static config (SSL + the unit's effective
+		// cert mode), never cert presence, so site re-render and tls swap stay
+		// byte-identical. Self-signed is excluded: pinning a browser to an
+		// untrusted cert would brick the name.
+		HSTS: site.SSL && u.Mode != "selfsigned",
 		// CloudflareOnly is derived purely from static config (like HSTS), never
 		// from cert presence, so the site re-render and the tls swap stay
 		// byte-identical.
@@ -262,7 +339,9 @@ func nginxRenderData(s *config.Server, site config.Site) nginxData {
 // berth enables vhosts via `include /etc/nginx/sites-enabled/*;`, a wildcard
 // nginx expands in LEXICOGRAPHIC order — so the owner must be the alphabetically
 // smallest HTTP/3 domain (the block nginx parses first), independent of the order
-// the sites appear in the config. Empty when none enable HTTP/3.
+// the sites appear in the config. Empty when none enable HTTP/3. With
+// nginx.reject_unknown_hosts on, the catch-all default server carries the flag
+// instead (nginxRenderData).
 func quicReuseportOwner(s *config.Server) string {
 	owner := ""
 	for _, site := range s.Sites {
@@ -277,14 +356,16 @@ func quicReuseportOwner(s *config.Server) string {
 // open UDP/443 for QUIC.
 func anySiteHTTP3(s *config.Server) bool { return quicReuseportOwner(s) != "" }
 
+// renderNginxHTTP and renderNginxHTTPS render the site's PRIMARY unit alone:
+// the HTTP-only block, or the HTTPS blocks (HTTP redirect + TLS). For a site
+// without aliases that is the whole vhost file renderSiteNginxWith composes;
+// vhost writes always go through renderSiteNginxWith.
 func renderNginxHTTP(s *config.Server, site config.Site) ([]byte, error) {
-	return templates.Render("nginx_http.conf.tmpl", nginxRenderData(s, site))
+	return templates.Render("nginx_http.conf.tmpl", nginxRenderData(s, site, site.CertUnits()[0]))
 }
 
-// renderNginxHTTPS renders the 443 server block (HTTP redirect + TLS); shared by
-// the site step (idempotent re-render) and the tls step (first issuance).
 func renderNginxHTTPS(s *config.Server, site config.Site) ([]byte, error) {
-	return templates.Render("nginx_https.conf.tmpl", nginxRenderData(s, site))
+	return templates.Render("nginx_https.conf.tmpl", nginxRenderData(s, site, site.CertUnits()[0]))
 }
 
 func renderFPMPool(s *config.Server, site config.Site) ([]byte, error) {
@@ -774,6 +855,21 @@ func (st site) Check(ctx context.Context, rc provision.RunCtx, s *config.Server,
 			return provision.CheckResult{}, err
 		}
 	}
+	// Same unconditional pre-check for the catch-all default server: a foreign
+	// file at its path refuses without --force, whatever drifted before it.
+	if s.Nginx.RejectUnknownHosts {
+		ds, err := renderDefaultServer(s)
+		if err != nil {
+			return provision.CheckResult{}, err
+		}
+		state, err := checkManagedFile(ctx, r, nginxDefaultServerPath, ds)
+		if err != nil {
+			return provision.CheckResult{}, err
+		}
+		if _, err := managedFileSatisfied(state, nginxDefaultServerPath, rc.Force); err != nil {
+			return provision.CheckResult{}, err
+		}
+	}
 	for _, mf := range mfs {
 		var reason string
 		if mf.remove {
@@ -831,6 +927,9 @@ func (st site) Check(ctx context.Context, rc provision.RunCtx, s *config.Server,
 	var vhosts, pools []string
 	if s.AnyCloudflareOnly() {
 		vhosts = append(vhosts, cloudflareConfPath)
+	}
+	if s.Nginx.RejectUnknownHosts {
+		vhosts = append(vhosts, nginxDefaultServerPath)
 	}
 	for _, site := range s.Sites {
 		vhosts = append(vhosts, nginxAvailablePath(site.Domain))
@@ -950,12 +1049,17 @@ func (site) changes(s *config.Server) []string {
 	if s.AnyWorkersRunning() {
 		out = append(out, "start workers: running programs that are not RUNNING")
 	}
-	return append(out,
+	out = append(out,
 		"reconcile per-site scheduler cron (install or remove)",
 		"remove orphan vhosts/pools/scheduler crons of sites no longer in the config",
 		"write global logrotate fragment",
 		"reconcile the global Cloudflare origin-lockdown snippet (write or remove)",
 	)
+	// A lingering catch-all with the knob off is previewed by plannedRemovals.
+	if s.Nginx.RejectUnknownHosts {
+		out = append(out, defaultServerChange)
+	}
+	return out
 }
 
 func (st site) Apply(ctx context.Context, rc provision.RunCtx, s *config.Server, r bssh.Runner) error {
@@ -981,9 +1085,9 @@ func (st site) Apply(ctx context.Context, rc provision.RunCtx, s *config.Server,
 	}
 
 	// Invalidate nginx's reload stamp before the first nginx-config mutation
-	// (the cloudflare snippet or a vhost): from here until markReloaded after
-	// the successful reload in step 3, a crash leaves no stamp and the next
-	// run reconciles with one reload.
+	// (the cloudflare snippet, the catch-all or a vhost): from here until
+	// markReloaded after the successful reload in step 3, a crash leaves no
+	// stamp and the next run reconciles with one reload.
 	if err := invalidateReloaded(ctx, r, "nginx"); err != nil {
 		return err
 	}
@@ -1005,7 +1109,26 @@ func (st site) Apply(ctx context.Context, rc provision.RunCtx, s *config.Server,
 		}
 	}
 
-	// 1) Per-site nginx server block (cert-aware) + enable.
+	// 0b) nginx.reject_unknown_hosts off: drift-remove a berth-managed catch-all
+	//     (never a foreign conf.d file, even with --force) BEFORE the vhosts are
+	//     rewritten: the owner vhost regains the QUIC `reuseport` below, and the
+	//     two must never sit on disk together — a restart before the next run
+	//     would fail on the duplicate listen option.
+	if !s.Nginx.RejectUnknownHosts {
+		present, err := managedFilePresent(ctx, r, nginxDefaultServerPath)
+		if err != nil {
+			return err
+		}
+		if present {
+			if res, err := r.Run(ctx, "rm -f "+shQuote(nginxDefaultServerPath), nil); err != nil {
+				return err
+			} else if res.ExitCode != 0 {
+				return fmt.Errorf("remove %s: %s", nginxDefaultServerPath, res.Stderr)
+			}
+		}
+	}
+
+	// 1) Per-site nginx server blocks (cert-aware per cert unit) + enable.
 	for _, site := range s.Sites {
 		conf, err := renderSiteNginx(ctx, r, s, site)
 		if err != nil {
@@ -1064,6 +1187,22 @@ func (st site) Apply(ctx context.Context, rc provision.RunCtx, s *config.Server,
 			return fmt.Errorf("orphan vhost %s: enabled entry %s is a foreign file or hardlink, not berth's symlink — remove it manually; nginx keeps serving the removed site otherwise (the berth-marked vhost file is kept so every run repeats this error)", p, link)
 		} else if res.ExitCode != 0 {
 			return fmt.Errorf("remove orphan vhost %s: %s", p, res.Stderr)
+		}
+	}
+
+	// 2b) nginx.reject_unknown_hosts on: write the catch-all LAST in the nginx
+	//     write set — after every vhost (and orphan vhost) gave up the QUIC
+	//     `reuseport`, so the disk never holds two listeners claiming it — and
+	//     before the single nginx -t that validates the coordinated change.
+	if s.Nginx.RejectUnknownHosts {
+		ds, err := renderDefaultServer(s)
+		if err != nil {
+			return err
+		}
+		if err := writeManagedFile(ctx, r, rc.Force, bssh.FileSpec{
+			Path: nginxDefaultServerPath, Content: ds, Owner: "root", Group: "root", Mode: 0o644, Sudo: true,
+		}); err != nil {
+			return fmt.Errorf("write %s: %w", nginxDefaultServerPath, err)
 		}
 	}
 

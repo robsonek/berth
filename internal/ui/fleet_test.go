@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/robsonek/berth/internal/status"
@@ -159,5 +160,30 @@ func TestFleetModelDetailShowsDriftWarnings(t *testing.T) {
 	view := newFleetModel(hosts).toggleDetail().View()
 	if !strings.Contains(view, "restarts: a reboot is pending") {
 		t.Errorf("detail view missing the warning:\n%s", view)
+	}
+}
+
+// Each alias group gets its own line right under its site, with the same
+// mode and expiry columns as the site's own certificate: names joined by a
+// space, and "no certificate" for a group that has none yet.
+func TestFleetDrillDownListsAliasGroups(t *testing.T) {
+	h := hostFixture()
+	notAfter := time.Date(2026, 8, 8, 7, 31, 0, 0, time.UTC)
+	days := 10
+	h.Sites[0].Aliases = []status.AliasStatus{
+		{Names: []string{"shop.example.net", "www.shop.example.net"},
+			Cert: status.CertStatus{Mode: "letsencrypt", Present: true, NotAfter: &notAfter, DaysLeft: &days}},
+		{Names: []string{"preview.example.net"}, Cert: status.CertStatus{Mode: "selfsigned"}},
+	}
+	h.Sites = append(h.Sites, status.SiteStatus{Domain: "blog.example.com"})
+	view := newFleetModel([]status.HostStatus{h}).toggleDetail().View()
+
+	site := "  app.example.com\tletsencrypt\t" + h.Sites[0].Cert.NotAfter.Format("2006-01-02") + " (61d)\n"
+	want := site +
+		"  shop.example.net www.shop.example.net\tletsencrypt\t2026-08-08 (10d)\n" +
+		"  preview.example.net\tselfsigned\tno certificate\n" +
+		"  blog.example.com\t\tno certificate\n"
+	if !strings.Contains(view, want) {
+		t.Errorf("detail view must list each group right under its site:\n%s", view)
 	}
 }

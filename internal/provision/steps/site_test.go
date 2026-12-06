@@ -2,6 +2,7 @@ package steps
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -79,6 +80,7 @@ func TestSiteApplyAbortsOnNginxTestFailure(t *testing.T) {
 	f.On("ln -sfn '/etc/nginx/sites-available/app.example.com' '/etc/nginx/sites-enabled/app.example.com'", bssh.Result{})
 	f.On("nginx -t", bssh.Result{ExitCode: 1, Stderr: "invalid config"})
 	f.On("cat "+shQuote(cloudflareConfPath), bssh.Result{ExitCode: 1}) // disabled cloudflare snippet absent
+	stubDefaultServerAbsent(f)
 	// systemctl reload is intentionally NOT stubbed: it must never be called.
 
 	err := Site().Apply(context.Background(), provision.RunCtx{}, s, f)
@@ -164,6 +166,7 @@ func TestSiteApplyFPMTestFailureIsTerminalDiagnosis(t *testing.T) {
 	f.On("cat "+shQuote(nginxAvailablePath("app.example.com")), bssh.Result{ExitCode: 1})
 	f.On("ln -sfn '/etc/nginx/sites-available/app.example.com' '/etc/nginx/sites-enabled/app.example.com'", bssh.Result{})
 	f.On("cat "+shQuote(cloudflareConfPath), bssh.Result{ExitCode: 1})
+	stubDefaultServerAbsent(f)
 	f.On("nginx -t", bssh.Result{})
 	f.On("systemctl reload nginx", bssh.Result{})
 	f.On(markReloadedCmd("nginx"), bssh.Result{})
@@ -197,6 +200,7 @@ func TestSiteApplyRefusesForeignVhost(t *testing.T) {
 	f := bssh.NewFakeRunner()
 	stubEmptyDiscovery(f, s)                                               // Apply's read-only orphan discovery runs first
 	f.On("rm -f "+shQuote("/var/lib/berth/nginx.reloaded"), bssh.Result{}) // stamp invalidation up front
+	stubDefaultServerAbsent(f)
 	f.On("cat "+shQuote(nginxAvailablePath("app.example.com")), bssh.Result{ExitCode: 0, Stdout: "server { listen 80; } # hand-written\n"})
 
 	err := Site().Apply(context.Background(), provision.RunCtx{}, s, f)
@@ -489,8 +493,14 @@ func TestSiteVhostHonorsUploadMax(t *testing.T) {
 }
 
 func TestSiteHTTPSRenderMatchesTLSSwap(t *testing.T) {
-	// site's cert-aware HTTPS render and the tls step's swap share renderNginxHTTPS,
-	// so they must be byte-identical or `site` re-runs detect endless drift.
+	// site's cert-aware render and the tls step's swap both compose the vhost
+	// through renderSiteNginxWith (they differ only in how a unit's installed
+	// certificate is learned); for a site without aliases whose certificate is
+	// installed that composition is exactly the primary's HTTPS blocks
+	// (renderNginxHTTPS). They must be byte-identical or `site` re-runs detect
+	// endless drift; the alias-block case is held by the read-only contract's
+	// maximal converged profile, whose vhost is modelled through the same
+	// composer.
 	s := siteServer()
 	s.Sites[0].SSL = true
 	withCert := bssh.NewFakeRunner()
@@ -753,13 +763,17 @@ func TestSiteApplyEnsuresCronWhenSchedulerEnabled(t *testing.T) {
 }
 
 // siteStampFileLists mirrors Check's stamp-probe list construction: the
-// cloudflare snippet FIRST when any site is cloudflare_only, then every site's
+// cloudflare snippet FIRST when any site is cloudflare_only, then the catch-all
+// default server when nginx.reject_unknown_hosts is on, then every site's
 // vhost / pool in config order, then the governing directory (sites-enabled /
 // pool.d) whose mtime covers link/file creation and removal. Kept in lock-step
 // with site.Check by the tests that use it.
 func siteStampFileLists(s *config.Server) (vhosts, pools []string) {
 	if s.AnyCloudflareOnly() {
 		vhosts = append(vhosts, cloudflareConfPath)
+	}
+	if s.Nginx.RejectUnknownHosts {
+		vhosts = append(vhosts, nginxDefaultServerPath)
 	}
 	for _, site := range s.Sites {
 		vhosts = append(vhosts, nginxAvailablePath(site.Domain))
@@ -829,6 +843,14 @@ func stubManagedSiteFiles(t *testing.T, s *config.Server, f *bssh.FakeRunner) {
 	}
 }
 
+// stubDefaultServerAbsent answers the catch-all's marker probe (cat) as
+// "absent". With nginx.reject_unknown_hosts off, the site step's marker-guarded
+// drift-removal entry for the catch-all probes it on every Check and Apply;
+// with the knob on, the same cat is the write-guard read.
+func stubDefaultServerAbsent(f *bssh.FakeRunner) {
+	f.On("cat "+shQuote(nginxDefaultServerPath), bssh.Result{ExitCode: 1})
+}
+
 // stubFPMApply stubs the commands the Apply path runs after writing the pool:
 // disabling the stock www pool, validating + reloading php-fpm, validating the
 // global logrotate fragment, and refreshing supervisord (reread/update) so a
@@ -857,6 +879,7 @@ func stubFPMApply(s *config.Server, f *bssh.FakeRunner) {
 	f.On("systemctl is-active cron", bssh.Result{})
 	f.On("systemctl is-enabled cron", bssh.Result{})
 	f.On("cat "+shQuote(cloudflareConfPath), bssh.Result{ExitCode: 1}) // step-0 cloudflare snippet absent
+	stubDefaultServerAbsent(f)
 	// Write-guard reads: every managed file Apply may write is absent by default.
 	// Tests that model a pre-existing file re-stub the specific path AFTER this.
 	f.On("cat "+shQuote(logrotatePath), bssh.Result{ExitCode: 1})
@@ -934,6 +957,7 @@ func TestSiteCheckSatisfiedAfterTLSSwap(t *testing.T) {
 	fCheck.On("ls -1 /etc/supervisor/conf.d/berth-*.conf 2>/dev/null", bssh.Result{})
 	stubEmptyDiscovery(fCheck, s)
 	fCheck.On("cat "+shQuote(cloudflareConfPath), bssh.Result{ExitCode: 1}) // cloudflare snippet absent (off), remove-entry satisfied
+	stubDefaultServerAbsent(fCheck)
 
 	cr, err := Site().Check(ctx, provision.RunCtx{}, s, fCheck)
 	if err != nil {
@@ -1776,6 +1800,7 @@ func TestSiteApplyNoNginxStampWhenValidationFails(t *testing.T) {
 	f.On("cat "+shQuote(nginxAvailablePath("app.example.com")), bssh.Result{ExitCode: 1}) // vhost write-guard: absent
 	f.On("ln -sfn '/etc/nginx/sites-available/app.example.com' '/etc/nginx/sites-enabled/app.example.com'", bssh.Result{})
 	f.On("cat "+shQuote(cloudflareConfPath), bssh.Result{ExitCode: 1}) // disabled-snippet probe: absent
+	stubDefaultServerAbsent(f)
 	f.On("nginx -t", bssh.Result{ExitCode: 1, Stderr: "broken"})
 
 	err := Site().Apply(context.Background(), provision.RunCtx{}, s, f)
@@ -2777,5 +2802,571 @@ func TestSiteChangesListStartWorkersOnlyWhenRunning(t *testing.T) {
 	perSite.Sites[0].Workers = "dormant" // the site override wins
 	if got := (site{}).changes(perSite); slices.Contains(got, start) {
 		t.Errorf("site-overridden-to-dormant changes = %q, must not list %q", got, start)
+	}
+}
+
+// --- site aliases (one vhost file, one block set per cert unit) and the
+// --- opt-in catch-all default server (nginx.reject_unknown_hosts).
+
+// updateGoldens rewrites this package's testdata goldens, the internal/templates
+// checkGolden pattern for renders composed in this package:
+// go test ./internal/provision/steps/ -run Golden -update (then read the diff).
+var updateGoldens = flag.Bool("update", false, "rewrite the steps package's testdata goldens")
+
+func checkStepsGolden(t *testing.T, golden string, got []byte) {
+	t.Helper()
+	path := filepath.Join("testdata", golden)
+	if *updateGoldens {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, got, 0o644); err != nil {
+			t.Fatalf("write golden %q: %v", path, err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read golden %q (run with -update to create): %v", path, err)
+	}
+	if string(got) != string(want) {
+		t.Errorf("render mismatch for %s; run with -update to refresh\n got:\n%s", golden, got)
+	}
+}
+
+// templatesGolden reads one of internal/templates' goldens. Those are frozen
+// for this feature, so they pin the primary-only vhost and the catch-all byte
+// for byte from outside the steps package's own render path.
+func templatesGolden(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "templates", "testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// aliasSiteServer is siteServer with Let's Encrypt SSL and one alias group.
+func aliasSiteServer() *config.Server {
+	s := siteServer()
+	s.Sites[0].SSL = true
+	s.Sites[0].SSLEmail = "ops@example.com"
+	s.Sites[0].Aliases = []config.SiteAlias{{Names: []string{"shop.example.net", "www.shop.example.net"}}}
+	return s
+}
+
+// writtenFile returns the content Apply last wrote to path, and whether it did.
+func writtenFile(f *bssh.FakeRunner, path string) (bssh.FileSpec, bool) {
+	var got bssh.FileSpec
+	var ok bool
+	for _, w := range f.Writes() {
+		if w.Path == path {
+			got, ok = w, true
+		}
+	}
+	return got, ok
+}
+
+func TestSiteRendersOneBlockSetPerCertUnit(t *testing.T) {
+	s := aliasSiteServer()
+	site := s.Sites[0]
+	group := site.CertUnits()[1]
+	primaryHTTPS, err := renderNginxHTTPS(s, site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	render := func(groupCertExit int) string {
+		t.Helper()
+		f := bssh.NewFakeRunner()
+		f.On("test -e "+shQuote(certFullchainPath(site)), bssh.Result{})
+		f.On("test -e "+shQuote(unitFullchainPath(group)), bssh.Result{ExitCode: groupCertExit})
+		got, err := renderSiteNginx(context.Background(), f, s, site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(got)
+	}
+	groupPart := func(got string) string {
+		t.Helper()
+		if n := strings.Count(got, managedMarker); n != 1 || !strings.HasPrefix(got, managedMarker+"\n") {
+			t.Errorf("the vhost must carry exactly one managed marker, as its first line (got %d):\n%s", n, got)
+		}
+		rest, ok := strings.CutPrefix(got, string(primaryHTTPS)+"\n")
+		if !ok {
+			t.Fatalf("the primary blocks must come first, byte-identical to the primary-only render:\n%s", got)
+		}
+		return rest
+	}
+
+	// Group certificate absent: its HTTP-only block serves the app and the
+	// group's own ACME webroot, so the tls step's challenge can pass.
+	rest := groupPart(render(1))
+	for _, want := range []string{
+		"listen 80;",
+		"server_name shop.example.net www.shop.example.net;",
+		"root /var/www/berth-acme/shop.example.net;",
+		"fastcgi_pass unix:/run/php/berth-app_example_com.sock;",
+	} {
+		if !strings.Contains(rest, want) {
+			t.Errorf("the group's HTTP-only block lacks %q:\n%s", want, rest)
+		}
+	}
+	if strings.Contains(rest, "listen 443") || strings.Contains(rest, "ssl_certificate") {
+		t.Errorf("a group without its certificate must stay HTTP-only:\n%s", rest)
+	}
+
+	// Group certificate present: the group's own HTTPS blocks, still the
+	// site's deploy path and FPM socket.
+	rest = groupPart(render(0))
+	for _, want := range []string{
+		"listen 443 ssl;",
+		"ssl_certificate /etc/letsencrypt/live/shop.example.net/fullchain.pem;",
+		"ssl_certificate_key /etc/letsencrypt/live/shop.example.net/privkey.pem;",
+		"root /var/www/myapp/current/public;",
+		"fastcgi_pass unix:/run/php/berth-app_example_com.sock;",
+		`add_header Strict-Transport-Security "max-age=31536000" always;`,
+	} {
+		if !strings.Contains(rest, want) {
+			t.Errorf("the group's HTTPS blocks lack %q:\n%s", want, rest)
+		}
+	}
+	if n := strings.Count(rest, "server_name shop.example.net www.shop.example.net;"); n != 2 {
+		t.Errorf("the group's redirect and 443 blocks must both name the group (%d found):\n%s", n, rest)
+	}
+	if strings.Contains(rest, "app.example.com") {
+		t.Errorf("the group's blocks must not name the site domain or its certificate:\n%s", rest)
+	}
+}
+
+// TestSiteAliasVhostGoldens pins the whole composed vhost file of a site with
+// one alias group: primary HTTPS + group HTTP-only, and both HTTPS.
+func TestSiteAliasVhostGoldens(t *testing.T) {
+	s := aliasSiteServer()
+	site := s.Sites[0]
+	primaryOnly := func(u config.CertUnit) (bool, error) { return !u.Alias, nil }
+	everyUnit := func(config.CertUnit) (bool, error) { return true, nil }
+	got, err := renderSiteNginxWith(s, site, primaryOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStepsGolden(t, "site_alias_vhost_http.golden", got)
+	got, err = renderSiteNginxWith(s, site, everyUnit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStepsGolden(t, "site_alias_vhost_https.golden", got)
+}
+
+func TestSiteAliasBlocksOnNonSSLSite(t *testing.T) {
+	s := aliasSiteServer()
+	s.Sites[0].SSL = false
+	s.Sites[0].SSLEmail = ""
+	site := s.Sites[0]
+	f := bssh.NewFakeRunner() // nothing stubbed: any certificate probe would fail the render
+	got, err := renderSiteNginx(context.Background(), f, s, site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := f.Calls(); len(calls) != 0 {
+		t.Errorf("a non-SSL site probes no certificate (its groups' neither); got %v", calls)
+	}
+	primaryHTTP, err := renderNginxHTTP(s, site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest, ok := strings.CutPrefix(string(got), string(primaryHTTP)+"\n")
+	if !ok {
+		t.Fatalf("the primary HTTP block must come first, byte-identical to the primary-only render:\n%s", got)
+	}
+	for _, want := range []string{"listen 80;", "server_name shop.example.net www.shop.example.net;", "root /var/www/berth-acme/shop.example.net;"} {
+		if !strings.Contains(rest, want) {
+			t.Errorf("the group's HTTP block lacks %q:\n%s", want, rest)
+		}
+	}
+	if strings.Contains(string(got), "listen 443") || strings.Contains(string(got), "Strict-Transport-Security") {
+		t.Errorf("a non-SSL site's blocks are all plain HTTP:\n%s", got)
+	}
+}
+
+// TestSiteWithoutAliasesRendersToday: a site without aliases renders the
+// frozen internal/templates goldens byte for byte, with the one certificate
+// probe it always made (none for a non-SSL site), and its Apply touches the
+// catch-all path only through the one read-only drift-removal probe.
+func TestSiteWithoutAliasesRendersToday(t *testing.T) {
+	for _, c := range []struct {
+		ssl, http3 bool
+		certExit   int
+		golden     string
+	}{
+		{ssl: false, golden: "nginx_http.golden"},
+		{ssl: true, certExit: 1, golden: "nginx_http.golden"},
+		{ssl: true, certExit: 0, golden: "nginx_https.golden"},
+		{ssl: true, http3: true, certExit: 0, golden: "nginx_https_http3.golden"},
+	} {
+		s := siteServer()
+		s.Sites[0].DeployPath = "/home/deploy/myapp" // the goldens' deploy path
+		s.Sites[0].SSL = c.ssl
+		s.Sites[0].HTTP3 = c.http3
+		site := s.Sites[0]
+		probe := "test -e " + shQuote(certFullchainPath(site))
+		f := bssh.NewFakeRunner()
+		f.On(probe, bssh.Result{ExitCode: c.certExit})
+		got, err := renderSiteNginx(context.Background(), f, s, site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != templatesGolden(t, c.golden) {
+			t.Errorf("ssl=%v http3=%v cert=%d: vhost differs from %s:\n%s", c.ssl, c.http3, c.certExit, c.golden, got)
+		}
+		var want []string
+		if c.ssl {
+			want = []string{probe}
+		}
+		var calls []string
+		for _, call := range f.Calls() {
+			calls = append(calls, call.Cmd)
+		}
+		if !slices.Equal(calls, want) {
+			t.Errorf("ssl=%v: render probes = %q, want %q", c.ssl, calls, want)
+		}
+		if c.ssl && c.certExit == 0 {
+			primary, err := renderNginxHTTPS(s, site)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(primary) {
+				t.Error("the cert-aware render must equal the primary-only HTTPS renderer")
+			}
+		}
+	}
+
+	s := siteServer()
+	s.Queue = true // TestSiteApplyWritesManagedFiles' setup
+	f := bssh.NewFakeRunner()
+	stubSiteApply(s, f)
+	if err := Site().Apply(context.Background(), provision.RunCtx{}, s, f); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.Calls() {
+		if strings.Contains(c.Cmd, nginxDefaultServerPath) && c.Cmd != "cat "+shQuote(nginxDefaultServerPath) {
+			t.Errorf("knob off: only the read-only marker probe may name the catch-all; got %q", c.Cmd)
+		}
+	}
+	if _, wrote := writtenFile(f, nginxDefaultServerPath); wrote {
+		t.Error("knob off: the catch-all must not be written")
+	}
+}
+
+func TestManagedSiteFilesDefaultServerEntry(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		s := siteServer()
+		s.Nginx.RejectUnknownHosts = on
+		f := bssh.NewFakeRunner()
+		f.On("ls -1 /etc/supervisor/conf.d/berth-*.conf 2>/dev/null", bssh.Result{})
+		stubEmptyDiscovery(f, s)
+		mfs, err := managedSiteFiles(context.Background(), f, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := renderDefaultServer(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, mf := range mfs {
+			if mf.path != nginxDefaultServerPath {
+				continue
+			}
+			n++
+			if on && (mf.remove || string(mf.content) != string(want)) {
+				t.Errorf("knob on: want a content entry with the rendered catch-all, got remove=%v", mf.remove)
+			}
+			if !on && !mf.remove {
+				t.Error("knob off: want a (marker-guarded) remove entry")
+			}
+		}
+		if n != 1 {
+			t.Errorf("on=%v: managedSiteFiles lists the catch-all %d times, want 1", on, n)
+		}
+	}
+}
+
+func TestSiteWritesDefaultServerWhenRejectUnknownHosts(t *testing.T) {
+	for _, c := range []struct {
+		http3  bool
+		golden string
+	}{
+		{false, "nginx_default_server.golden"},
+		{true, "nginx_default_server_quic.golden"},
+	} {
+		s := siteServer()
+		s.Nginx.RejectUnknownHosts = true
+		s.Sites[0].HTTP3 = c.http3
+		f := bssh.NewFakeRunner()
+		stubSiteApply(s, f)
+		if err := Site().Apply(context.Background(), provision.RunCtx{}, s, f); err != nil {
+			t.Fatalf("http3=%v: Apply: %v", c.http3, err)
+		}
+		w, ok := writtenFile(f, nginxDefaultServerPath)
+		if !ok {
+			t.Fatalf("http3=%v: Apply must write %s", c.http3, nginxDefaultServerPath)
+		}
+		if string(w.Content) != templatesGolden(t, c.golden) {
+			t.Errorf("http3=%v: catch-all differs from %s:\n%s", c.http3, c.golden, w.Content)
+		}
+		if w.Owner != "root" || w.Group != "root" || w.Mode != 0o644 || !w.Sudo {
+			t.Errorf("catch-all must be root:root 0644 via sudo; got %+v", w)
+		}
+	}
+
+	// Check: the catch-all joins the nginx reload-stamp probe set (after any
+	// Cloudflare snippet, before the vhosts).
+	s := siteServer()
+	s.Nginx.RejectUnknownHosts = true
+	f := bssh.NewFakeRunner()
+	stubManagedSiteFiles(t, s, f)
+	f.On("nginx -t", bssh.Result{})
+	f.On("php-fpm"+s.PHP.Version+" -t", bssh.Result{})
+	stubSiteConvergedProbes(s, f)
+	stamp := reloadedSinceCmd("nginx", nginxDefaultServerPath, nginxAvailablePath("app.example.com"), nginxEnabledDir)
+	f.On(stamp, bssh.Result{})
+	cr, err := Site().Check(context.Background(), provision.RunCtx{}, s, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cr.Satisfied {
+		t.Errorf("converged host with the catch-all in place must be satisfied; got %+v", cr)
+	}
+	if countCalls(f, stamp) != 1 {
+		t.Errorf("Check must probe the nginx stamp against the catch-all; calls=%v", f.Calls())
+	}
+	if !slices.Contains((site{}).changes(s), defaultServerChange) {
+		t.Errorf("knob on: the plan must name the catch-all; got %q", (site{}).changes(s))
+	}
+	if slices.Contains((site{}).changes(siteServer()), defaultServerChange) {
+		t.Error("knob off: the plan must not name writing the catch-all")
+	}
+}
+
+func TestSiteRemovesManagedDefaultServerWhenOff(t *testing.T) {
+	s := siteServer() // knob off
+	berthCopy := bssh.Result{Stdout: managedMarker + "\nserver { return 444; }\n"}
+
+	fc := bssh.NewFakeRunner()
+	stubManagedSiteFiles(t, s, fc)
+	fc.On("cat "+shQuote(nginxDefaultServerPath), berthCopy)
+	cr, err := Site().Check(context.Background(), provision.RunCtx{}, s, fc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.Satisfied || !strings.Contains(cr.Reason, nginxDefaultServerPath) {
+		t.Errorf("a lingering berth catch-all must be drift; got %+v", cr)
+	}
+	if !slices.Contains(cr.Changes, "remove: "+nginxDefaultServerPath) {
+		t.Errorf("the plan must preview the removal; got %q", cr.Changes)
+	}
+
+	f := bssh.NewFakeRunner()
+	stubSiteApply(s, f)
+	f.On("cat "+shQuote(nginxDefaultServerPath), berthCopy)
+	f.On("rm -f "+shQuote(nginxDefaultServerPath), bssh.Result{})
+	o := &orderedRunner{FakeRunner: f}
+	if err := Site().Apply(context.Background(), provision.RunCtx{}, s, o); err != nil {
+		t.Fatal(err)
+	}
+	rm := eventIndex(o.events, "run:rm -f "+shQuote(nginxDefaultServerPath))
+	invalidate := eventIndex(o.events, "run:rm -f "+shQuote("/var/lib/berth/nginx.reloaded"))
+	vhost := eventIndex(o.events, "write:"+nginxAvailablePath("app.example.com"))
+	validate := eventIndex(o.events, "run:nginx -t")
+	if rm < 0 {
+		t.Fatalf("Apply must remove the berth catch-all; events %v", o.events)
+	}
+	// Inside the nginx window, and before the vhosts: an owner vhost that
+	// regains `reuseport` never shares the disk with the catch-all's.
+	if invalidate < 0 || rm < invalidate || vhost < 0 || rm > vhost || validate < 0 || rm > validate {
+		t.Errorf("removal must follow the stamp invalidation and precede the vhost write and nginx -t; invalidate=%d rm=%d vhost=%d nginx-t=%d", invalidate, rm, vhost, validate)
+	}
+	if _, wrote := writtenFile(f, nginxDefaultServerPath); wrote {
+		t.Error("knob off: the catch-all must not be written")
+	}
+}
+
+func TestSiteKeepsForeignDefaultServerWhenOff(t *testing.T) {
+	s := siteServer() // knob off
+	foreign := bssh.Result{Stdout: "server { listen 80 default_server; return 444; }\n"}
+
+	fc := bssh.NewFakeRunner()
+	stubManagedSiteFiles(t, s, fc)
+	fc.On("cat "+shQuote(nginxDefaultServerPath), foreign)
+	fc.On("nginx -t", bssh.Result{})
+	fc.On("php-fpm"+s.PHP.Version+" -t", bssh.Result{})
+	stubSiteConvergedProbes(s, fc)
+	cr, err := Site().Check(context.Background(), provision.RunCtx{Force: true}, s, fc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cr.Satisfied {
+		t.Errorf("a foreign file at the catch-all path is not berth's drift; got %+v", cr)
+	}
+
+	f := bssh.NewFakeRunner()
+	stubSiteApply(s, f)
+	f.On("cat "+shQuote(nginxDefaultServerPath), foreign)
+	if err := Site().Apply(context.Background(), provision.RunCtx{Force: true}, s, f); err != nil {
+		t.Fatal(err)
+	}
+	if countCalls(f, "rm -f "+shQuote(nginxDefaultServerPath)) != 0 {
+		t.Error("a foreign file at the catch-all path must never be removed, even with --force")
+	}
+	if _, wrote := writtenFile(f, nginxDefaultServerPath); wrote {
+		t.Error("knob off: the catch-all must not be written")
+	}
+}
+
+// TestSiteRefusesForeignDefaultServerWithoutForce: the knob-on catch-all gets
+// the same unconditional pre-check as berth-cloudflare.conf — a vhost that
+// drifts earlier in the managed-file loop must not hide the conflict.
+func TestSiteRefusesForeignDefaultServerWithoutForce(t *testing.T) {
+	s := siteServer()
+	s.Nginx.RejectUnknownHosts = true
+	drifted := bssh.Result{Stdout: managedMarker + "\nserver { listen 80; } # stale\n"}
+	foreign := bssh.Result{Stdout: "server { listen 80 default_server; return 444; }\n"}
+
+	f := bssh.NewFakeRunner()
+	stubManagedSiteFiles(t, s, f)
+	f.On("cat "+shQuote(nginxAvailablePath("app.example.com")), drifted)
+	f.On("cat "+shQuote(nginxDefaultServerPath), foreign)
+	_, err := Site().Check(context.Background(), provision.RunCtx{}, s, f)
+	if err == nil || !strings.Contains(err.Error(), nginxDefaultServerPath) || !strings.Contains(err.Error(), "not managed by berth") {
+		t.Fatalf("Check must refuse a foreign catch-all without --force; err = %v", err)
+	}
+
+	f2 := bssh.NewFakeRunner()
+	stubManagedSiteFiles(t, s, f2)
+	f2.On("cat "+shQuote(nginxAvailablePath("app.example.com")), drifted)
+	f2.On("cat "+shQuote(nginxDefaultServerPath), foreign)
+	cr, err := Site().Check(context.Background(), provision.RunCtx{Force: true}, s, f2)
+	if err != nil {
+		t.Fatalf("with --force the foreign catch-all no longer aborts Check: %v", err)
+	}
+	if cr.Satisfied {
+		t.Error("the drifted vhost still leaves Check unsatisfied")
+	}
+
+	fa := bssh.NewFakeRunner()
+	stubSiteApply(s, fa)
+	fa.On("cat "+shQuote(nginxDefaultServerPath), foreign)
+	if err := Site().Apply(context.Background(), provision.RunCtx{}, s, fa); err == nil || !strings.Contains(err.Error(), "not managed by berth") {
+		t.Errorf("Apply must refuse to overwrite a foreign catch-all without --force; err = %v", err)
+	}
+	if _, wrote := writtenFile(fa, nginxDefaultServerPath); wrote {
+		t.Error("a foreign catch-all must not be overwritten without --force")
+	}
+	if countCalls(fa, "systemctl reload nginx") != 0 {
+		t.Error("nginx must not be reloaded after the refusal")
+	}
+}
+
+func TestQUICReuseportMovesToDefaultServer(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		s := siteServer()
+		s.Sites[0].SSL = true
+		s.Sites[0].SSLEmail = "ops@example.com"
+		s.Sites[0].HTTP3 = true
+		s.Nginx.RejectUnknownHosts = reject
+		f := bssh.NewFakeRunner()
+		stubSiteApply(s, f)
+		f.On("test -e "+shQuote(certFullchainPath(s.Sites[0])), bssh.Result{})
+		o := &orderedRunner{FakeRunner: f}
+		if err := Site().Apply(context.Background(), provision.RunCtx{}, s, o); err != nil {
+			t.Fatalf("reject=%v: %v", reject, err)
+		}
+		w, ok := writtenFile(f, nginxAvailablePath("app.example.com"))
+		if !ok {
+			t.Fatal("vhost not written")
+		}
+		vhost := string(w.Content)
+		ds, wroteDS := writtenFile(f, nginxDefaultServerPath)
+		if !reject {
+			if !strings.Contains(vhost, "listen 443 quic reuseport;") || !strings.Contains(vhost, "listen [::]:443 quic reuseport;") {
+				t.Errorf("knob off: the owner vhost keeps reuseport:\n%s", vhost)
+			}
+			if wroteDS {
+				t.Error("knob off: no catch-all")
+			}
+			continue
+		}
+		if strings.Contains(vhost, "reuseport") || !strings.Contains(vhost, "listen 443 quic;") || !strings.Contains(vhost, "listen [::]:443 quic;") {
+			t.Errorf("knob on: no vhost carries reuseport, the QUIC listeners stay:\n%s", vhost)
+		}
+		if !wroteDS || !strings.Contains(string(ds.Content), "listen 443 quic reuseport default_server;") ||
+			!strings.Contains(string(ds.Content), "listen [::]:443 quic reuseport default_server;") {
+			t.Errorf("knob on: the catch-all carries reuseport:\n%s", ds.Content)
+		}
+		// One write set, one validation: both files land after the stamp
+		// invalidation and before the single nginx -t.
+		invalidate := eventIndex(o.events, "run:rm -f "+shQuote("/var/lib/berth/nginx.reloaded"))
+		wv := eventIndex(o.events, "write:"+nginxAvailablePath("app.example.com"))
+		wd := eventIndex(o.events, "write:"+nginxDefaultServerPath)
+		validate := eventIndex(o.events, "run:nginx -t")
+		if countCalls(f, "nginx -t") != 1 {
+			t.Errorf("want exactly one nginx -t; calls=%v", f.Calls())
+		}
+		if invalidate < 0 || wv < invalidate || wd < invalidate || validate < wv || validate < wd {
+			t.Errorf("both writes must sit between the stamp invalidation and nginx -t; invalidate=%d vhost=%d catch-all=%d nginx-t=%d", invalidate, wv, wd, validate)
+		}
+		// The owner vhost drops reuseport before the catch-all claims it, so the
+		// files on disk never carry two reuseport listeners.
+		if wd < wv {
+			t.Errorf("the catch-all (event %d) must be written after the owner vhost (event %d)", wd, wv)
+		}
+	}
+
+	// Several HTTP/3 sites, knob on: the owner rule is off for every vhost.
+	s := &config.Server{
+		Nginx: config.Nginx{Source: "nginx", RejectUnknownHosts: true},
+		PHP:   config.PHP{Version: "8.4"},
+		Sites: []config.Site{
+			{Domain: "b.example.com", DeployPath: "/var/www/b", SSL: true, HTTP3: true},
+			{Domain: "a.example.com", DeployPath: "/var/www/a", SSL: true, HTTP3: true},
+		},
+	}
+	for _, site := range s.Sites {
+		got, err := renderNginxHTTPS(s, site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(got), "reuseport") {
+			t.Errorf("knob on: %s must not carry reuseport:\n%s", site.Domain, got)
+		}
+	}
+}
+
+func TestAliasBlocksNeverCarryReuseport(t *testing.T) {
+	s := aliasSiteServer()
+	s.Sites[0].HTTP3 = true
+	site := s.Sites[0]
+	f := bssh.NewFakeRunner()
+	f.On("test -e "+shQuote(certFullchainPath(site)), bssh.Result{})
+	f.On("test -e "+shQuote(unitFullchainPath(site.CertUnits()[1])), bssh.Result{})
+	got, err := renderSiteNginx(context.Background(), f, s, site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vhost := string(got)
+	for _, l := range []string{"listen 443 quic reuseport;", "listen [::]:443 quic reuseport;"} {
+		if n := strings.Count(vhost, l); n != 1 {
+			t.Errorf("%q must appear exactly once (the primary 443 block), got %d:\n%s", l, n, vhost)
+		}
+	}
+	primary, err := renderNginxHTTPS(s, site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest, ok := strings.CutPrefix(vhost, string(primary)+"\n")
+	if !ok {
+		t.Fatalf("primary blocks must come first:\n%s", vhost)
+	}
+	if strings.Contains(rest, "reuseport") || !strings.Contains(rest, "listen 443 quic;") || !strings.Contains(rest, "http3 on;") {
+		t.Errorf("the group keeps the site's HTTP/3 listeners without reuseport:\n%s", rest)
 	}
 }

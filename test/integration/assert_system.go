@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,8 +16,9 @@ import (
 // configured, /swapfile is an active swap area and vm.swappiness is 10; when sysctl
 // is enabled, each managed key's running value matches; when a timezone is set,
 // the live system zone matches; when a hostname is set, the static hostname
-// matches and /etc/hosts holds exactly one 127.0.1.1 alias — berth's marked
-// line. A no-op when all four are off.
+// matches and /etc/hosts holds exactly one 127.0.1.1 alias naming it — berth's
+// marked line or cloud-init's unmarked equivalent, the same rule the system
+// step's Check applies. A no-op when all four are off.
 func assertSwapSysctl(ctx context.Context, t *testing.T, c *bssh.Client, srv *config.Server) {
 	t.Helper()
 
@@ -94,27 +96,58 @@ func assertSwapSysctl(ctx context.Context, t *testing.T, c *bssh.Client, srv *co
 		if got := strings.TrimSpace(hn.Stdout); got != srv.System.Hostname {
 			t.Errorf("static hostname = %q, want %q", got, srv.System.Hostname)
 		}
-		// berth's exact marked alias line is present (-F fixed, -x whole line)...
-		assertExitZero(ctx, t, c, "marked 127.0.1.1 alias present",
-			"grep -Fxq '"+hostsAliasLine(srv.System.Hostname)+"' /etc/hosts")
-		// ...and it is the ONLY 127.0.1.1 line — a foreign alias beside it would
-		// keep resolving the image's old name (the takeover contract).
-		cnt, err := c.Run(ctx, `grep -c '^127\.0\.1\.1[[:space:]]' /etc/hosts`, nil)
+		// Exactly one 127.0.1.1 line — a foreign alias beside it would keep
+		// resolving the image's old name (the takeover contract) — and it names
+		// exactly the configured hostname. The marker is optional: a provider's
+		// cloud-init (manage_etc_hosts) rewrites the line unmarked on every boot,
+		// and the system step treats that line as converged.
+		hosts, err := c.Run(ctx, "cat /etc/hosts", nil)
 		if err != nil {
-			t.Fatalf("count 127.0.1.1 lines: %v", err)
+			t.Fatalf("cat /etc/hosts: %v", err)
 		}
-		if got := strings.TrimSpace(cnt.Stdout); got != "1" {
-			t.Errorf("127.0.1.1 alias lines in /etc/hosts = %s, want exactly 1", got)
+		if hosts.ExitCode != 0 {
+			t.Fatalf("cat /etc/hosts exit %d: %s", hosts.ExitCode, strings.TrimSpace(hosts.Stderr))
+		}
+		if entries := hostsAliasEntries(hosts.Stdout); len(entries) != 1 {
+			t.Errorf("127.0.1.1 alias lines in /etc/hosts = %d, want exactly 1", len(entries))
+		} else if !hostsAliasConverged(hosts.Stdout, srv.System.Hostname) {
+			t.Errorf("127.0.1.1 alias in /etc/hosts names %q, want %q (marker optional)",
+				entries[0], hostsAliasNames(srv.System.Hostname))
 		}
 	}
 }
 
-// hostsAliasLine mirrors steps.hostsHostnameLine (unexported): the exact marked
-// /etc/hosts alias line berth manages for the configured static hostname.
-func hostsAliasLine(hostname string) string {
-	names := hostname
+// hostsAliasNames mirrors steps.hostsAliasNames (unexported): the FQDN first,
+// then its short (first-label) alias.
+func hostsAliasNames(hostname string) []string {
 	if short, _, ok := strings.Cut(hostname, "."); ok && short != "" {
-		names = hostname + " " + short
+		return []string{hostname, short}
 	}
-	return "127.0.1.1 " + names + " # managed by berth"
+	return []string{hostname}
+}
+
+// hostsAliasEntries returns the name list of every 127.0.1.1 line in an
+// /etc/hosts body, comment lines and inline comments stripped (hosts(5): `#`
+// runs to the end of the line) — the lines steps.hostsAliasConverged counts.
+func hostsAliasEntries(content string) [][]string {
+	var entries [][]string
+	for _, line := range strings.Split(content, "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "127.0.1.1" {
+			continue
+		}
+		entries = append(entries, fields[1:])
+	}
+	return entries
+}
+
+// hostsAliasConverged mirrors steps.hostsAliasConverged (unexported): EXACTLY
+// one 127.0.1.1 line whose names, in order and with repeats dropped, are
+// hostsAliasNames(hostname) — with or without berth's marker.
+func hostsAliasConverged(content, hostname string) bool {
+	entries := hostsAliasEntries(content)
+	return len(entries) == 1 && slices.Equal(slices.Compact(entries[0]), hostsAliasNames(hostname))
 }

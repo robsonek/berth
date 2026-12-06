@@ -223,6 +223,16 @@ func TestClassifyCommandPolicy(t *testing.T) {
 		{"openssl x509 -noout --out /tmp/x -in /etc/ssl/cert.pem", cmdRejected},
 		{"openssl x509 -noout -out=/tmp/x -in /etc/ssl/cert.pem", cmdRejected},
 		{"openssl x509 -noout --out=/tmp/x -in /etc/ssl/cert.pem", cmdRejected},
+		// An alias group's self-signed name read (sanProbeFmt, tls.go): the
+		// one subjectAltName extension of exactly one certificate. An -out in
+		// the -in slot or after the operand, an extension LIST, and a second
+		// certificate operand are not the shape and must reject.
+		{"openssl x509 -noout -ext subjectAltName -in '/etc/ssl/berth/shop.example.net/fullchain.pem'", cmdReadOnly},
+		{"openssl x509 -noout -ext subjectAltName -out /tmp/x", cmdRejected},
+		{"openssl x509 -noout -ext subjectAltName -in '/etc/ssl/berth/shop.example.net/fullchain.pem' -out /tmp/x", cmdRejected},
+		{"openssl x509 -noout -ext subjectAltName,keyUsage -in '/etc/ssl/berth/shop.example.net/fullchain.pem'", cmdRejected},
+		{"openssl x509 -noout -ext subjectAltName -in '/etc/ssl/berth/shop.example.net/fullchain.pem' '/etc/ssl/berth/test.example.org/fullchain.pem'", cmdRejected},
+		{"openssl x509 -noout -ext subjectAltName -in -out", cmdRejected},
 		// The database step's information_schema probes (probeSQL,
 		// internal/database/mariadb.go): only the pinned
 		// `--protocol=socket -N -e "SELECT 1 FROM information_schema.…"`
@@ -554,6 +564,11 @@ var auditedScripts = map[string]string{
 	// chains joined with && — existence/type tests only, nothing writes.
 	noSymlinkWalkCmd("/var/www/app.example.com/shared/tmp"): "noSymlinkInPath (appdirs.go) over the fixture deploy tree: test -e/-L/-d chains — reads only",
 	noSymlinkWalkCmd("/var/www/berth-acme/app.example.com"): "noSymlinkInPath (appdirs.go) over the fixture ACME webroot: test -e/-L/-d chains — reads only",
+	// The same walk over each alias group's webroot (siteACMEWebroots,
+	// appdirs.go — the maximal variant's Let's Encrypt and self-signed
+	// groups): identical composition, one more path each.
+	noSymlinkWalkCmd("/var/www/berth-acme/shop.example.net"): "noSymlinkInPath (appdirs.go) over the fixture Let's Encrypt alias group's webroot: test -e/-L/-d chains — reads only",
+	noSymlinkWalkCmd("/var/www/berth-acme/test.example.org"): "noSymlinkInPath (appdirs.go) over the fixture self-signed alias group's webroot: test -e/-L/-d chains — reads only",
 
 	// assertOwnSSHDir's probe (accounts.go), one per managed account. Audited:
 	// `export LC_ALL=C`; `[ -e ]`/`[ -L ]` existence tests; `stat -c '%U %F'`
@@ -744,6 +759,12 @@ var auditedScripts = map[string]string{
 	restartedSinceCmd("nginx", "/etc/nginx/sites-available/app.example.com", "/etc/nginx/sites-enabled"):       "restartedSince (reloadstamp.go), the fallback for nginx vs the fixture vhost + sites-enabled dir: systemctl show + tr + [ -n ] + [ -e ] + systemctl is-active --quiet + stat %Y + [ -le ] — reads only",
 	reloadedSinceCmd("php8.4-fpm", "/etc/php/8.4/fpm/pool.d/app_example_com.conf", "/etc/php/8.4/fpm/pool.d"):  "reloadedSince (reloadstamp.go) for php8.4-fpm vs the fixture pool + pool.d dir: [ -e ] + [ -nt ] — reads only",
 	restartedSinceCmd("php8.4-fpm", "/etc/php/8.4/fpm/pool.d/app_example_com.conf", "/etc/php/8.4/fpm/pool.d"): "restartedSince (reloadstamp.go), the fallback for php8.4-fpm vs the fixture pool + pool.d dir: systemctl show + tr + [ -n ] + [ -e ] + systemctl is-active --quiet + stat %Y + [ -le ] — reads only",
+
+	// With nginx.reject_unknown_hosts (the maximal variant) the catch-all
+	// default server joins the nginx window ahead of the vhosts (site.go):
+	// the same two compositions over one more path.
+	reloadedSinceCmd("nginx", "/etc/nginx/conf.d/berth-default-server.conf", "/etc/nginx/sites-available/app.example.com", "/etc/nginx/sites-enabled"):  "reloadedSince (reloadstamp.go) for nginx vs the catch-all default server + the fixture vhost + sites-enabled dir: [ -e ] + [ -nt ] — reads only",
+	restartedSinceCmd("nginx", "/etc/nginx/conf.d/berth-default-server.conf", "/etc/nginx/sites-available/app.example.com", "/etc/nginx/sites-enabled"): "restartedSince (reloadstamp.go), the fallback for nginx vs the catch-all default server + the fixture vhost + sites-enabled dir: systemctl show + tr + [ -n ] + [ -e ] + systemctl is-active --quiet + stat %Y + [ -le ] — reads only",
 
 	// The glob-gate cascade (2026-07 remediation): filename expansion rewrites
 	// argv before the verb sees it, so * ? [ ] became metacharacters and the
@@ -1235,7 +1256,7 @@ var simpleShapes = []simpleShape{
 	{verb: "command", allow: func(a []string) bool { return len(a) == 2 && a[0] == "-v" && !strings.HasPrefix(a[1], "-") }, verdict: cmdReadOnly,
 		why: "pinned to `command -v <name>` (composer.go): a PATH lookup, nothing executed"},
 	{verb: "openssl", allow: opensslX509IsReadOnly, verdict: cmdReadOnly,
-		why: "pinned to the two x509 reads tls.go issues; -out and -writerand create files even under -noout, and every respelling falls out by not matching"},
+		why: "pinned to the x509 reads tls.go issues (the -checkend window, the subjectAltName read) and the plain -noout -in parse; -out and -writerand create files even under -noout, and every respelling falls out by not matching"},
 	{verb: "gpg", allow: gpgIsReadOnly, verdict: cmdReadOnly,
 		why: "pinned to KeyringHoldsExactly's exact argv (apt.go)"},
 	// ssh-keygen has writing modes (-p rewrites a key's passphrase in place,
@@ -1327,20 +1348,27 @@ func systemctlIsReadOnly(args []string) bool {
 	return false
 }
 
-// opensslX509IsReadOnly pins the two x509 reads tls.go issues: the
+// opensslX509IsReadOnly pins the x509 reads: the two tls.go issues — the
 // selfsigned validity window probe `x509 -checkend <seconds> -noout -in
-// <cert>` and the plain `x509 -noout -in <cert>` parse. Two rounds of
-// enumerating -out's spellings each missed one (--out, then the glued
-// -out=FILE — every one of which creates and truncates its file even under
-// -noout, probed on OpenSSL 3.6.3), and a third review found -writerand
-// (creates a seed file), so the predicate accepts exact shapes instead of
-// denying flag names. The operands may not themselves be options.
+// <cert>` and an alias group's self-signed name read `x509 -noout -ext
+// subjectAltName -in <cert>` (sanProbeFmt; -ext prints the one named
+// extension to stdout and takes no file) — and the plain `x509 -noout -in
+// <cert>` parse, held as a policy shape. Two rounds of enumerating -out's
+// spellings each missed one (--out, then the glued -out=FILE — every one of
+// which creates and truncates its file even under -noout, probed on OpenSSL
+// 3.6.3), and a third review found -writerand (creates a seed file), so the
+// predicate accepts exact shapes instead of denying flag names: the -ext
+// value is the one literal extension name, never a list, and each shape
+// takes exactly one certificate operand, which may not itself be an option.
 func opensslX509IsReadOnly(args []string) bool {
 	switch {
 	case len(args) == 4 && args[0] == "x509" && args[1] == "-noout" && args[2] == "-in":
 		return !strings.HasPrefix(args[3], "-")
 	case len(args) == 6 && args[0] == "x509" && args[1] == "-checkend" && allDigits(args[2]) &&
 		args[3] == "-noout" && args[4] == "-in":
+		return !strings.HasPrefix(args[5], "-")
+	case len(args) == 6 && args[0] == "x509" && args[1] == "-noout" && args[2] == "-ext" &&
+		args[3] == "subjectAltName" && args[4] == "-in":
 		return !strings.HasPrefix(args[5], "-")
 	}
 	return false

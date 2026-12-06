@@ -27,9 +27,23 @@ func acmeWebroot(domain string) string {
 	return acmeWebrootBase + "/" + domain
 }
 
+// siteACMEWebroots lists a site's ACME webroots, one per certificate unit
+// (config.Site.CertUnits): the primary's acmeWebroot(site.Domain) first, then
+// one per alias group, keyed by the group's first name. Every one is created
+// and guarded exactly like the primary's (root:root 0755, same ancestry and
+// symlink gates); a site without aliases yields only the primary's.
+func siteACMEWebroots(site config.Site) []string {
+	units := site.CertUnits()
+	out := make([]string, 0, len(units))
+	for _, u := range units {
+		out = append(out, acmeWebroot(u.Key))
+	}
+	return out
+}
+
 type appDirs struct{}
 
-// AppDirs creates the per-site deployment directories and ACME webroot BEFORE any
+// AppDirs creates the per-site deployment directories and ACME webroots BEFORE any
 // secret is persisted, so seeding shared/.env (the database step) has a place to
 // write (design §6.4). Each site's directories are owned by that site's OS user
 // for isolation: deploy_path is <user>:www-data mode 0710 (nginx/www-data may
@@ -93,19 +107,28 @@ func assertNoSymlinkDeployTree(ctx context.Context, r bssh.Runner, site config.S
 }
 
 // assertNoSymlinkTargets is the appdirs-wide variant: the root-controlled
-// ancestry requirement for the two directories root itself creates, then the
-// deploy tree and the site's ACME webroot.
+// ancestry requirement for the directories root itself creates, then the
+// deploy tree and the site's ACME webroots (the primary's, then one per alias
+// group).
 //
 // Ancestry goes FIRST: it is the broadest condition (an unsafe ancestor makes
-// every verdict below it meaningless) and it costs one round-trip.
+// every verdict below it meaningless) and it costs one round-trip. Every
+// webroot shares the primary's ancestry (/var/www/berth-acme and up) and the
+// probe dedupes components, so alias groups add nothing to that probe.
 func assertNoSymlinkTargets(ctx context.Context, r bssh.Runner, _ *config.Server, site config.Site) error {
-	if err := assertSafeAncestry(ctx, r, site.Domain, site.DeployPath, acmeWebroot(site.Domain)); err != nil {
+	webroots := siteACMEWebroots(site)
+	if err := assertSafeAncestry(ctx, r, site.Domain, append([]string{site.DeployPath}, webroots...)...); err != nil {
 		return err
 	}
 	if err := assertNoSymlinkDeployTree(ctx, r, site); err != nil {
 		return err
 	}
-	return assertNoSymlinkAt(ctx, r, site.Domain, acmeWebroot(site.Domain))
+	for _, w := range webroots {
+		if err := assertNoSymlinkAt(ctx, r, site.Domain, w); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // assertSafeAncestry refuses when any EXISTING ancestor of any given path is
@@ -223,15 +246,19 @@ func (a appDirs) Check(ctx context.Context, _ provision.RunCtx, s *config.Server
 		user := s.SiteUser(site)
 		// Owner AND mode: deploy_path 0710 (<user>:www-data — nginx traverses,
 		// sibling tenants cannot enter), shared/ and shared/tmp 0700 private,
-		// ACME webroot 0755. A drifted mode silently breaks tenant isolation, so
-		// it is probed exactly like ownership (stat prints modes without a
-		// leading zero). Apply's install -d resets both on existing dirs.
-		for _, d := range []struct{ path, meta string }{
+		// ACME webroots 0755 (the primary's, then one per alias group). A
+		// drifted mode silently breaks tenant isolation, so it is probed
+		// exactly like ownership (stat prints modes without a leading zero).
+		// Apply's install -d resets both on existing dirs.
+		dirs := []struct{ path, meta string }{
 			{site.DeployPath, user + ":www-data 710"},
 			{site.DeployPath + "/shared", user + ":" + user + " 700"},
 			{site.DeployPath + "/shared/tmp", user + ":" + user + " 700"},
-			{acmeWebroot(site.Domain), "root:root 755"},
-		} {
+		}
+		for _, w := range siteACMEWebroots(site) {
+			dirs = append(dirs, struct{ path, meta string }{w, "root:root 755"})
+		}
+		for _, d := range dirs {
 			meta, present, err := statOwnerMode(ctx, r, d.path)
 			if err != nil {
 				return provision.CheckResult{}, err
@@ -272,16 +299,19 @@ func (appDirs) Apply(ctx context.Context, _ provision.RunCtx, s *config.Server, 
 		// leave an existing setgid directory at 2700 while Check demands 700 —
 		// an endlessly re-applying step. Five digits clear the bits explicitly.
 		//
-		// Root creates only the two directories whose whole ancestry is
+		// Root creates only the directories whose whole ancestry is
 		// root-controlled (assertSafeAncestry proves it) and whose owner/group
 		// the running account could not set for itself.
 		rootDirs := []string{
 			// deploy_path: site user owns it, group www-data + mode 0710 lets nginx
 			// traverse to public/ while other site users cannot enter.
 			fmt.Sprintf("install -d -o %s -g www-data -m 00710 %s", user, shQuote(site.DeployPath)),
-			// ACME webroot: root-owned, because root-run certbot writes the
-			// challenge files inside it and nginx only reads (see acmeWebroot).
-			fmt.Sprintf("install -d -o root -g root -m 00755 %s", shQuote(acmeWebroot(site.Domain))),
+		}
+		// ACME webroots (the primary's, then one per alias group): root-owned,
+		// because root-run certbot writes the challenge files inside them and
+		// nginx only reads (see acmeWebroot).
+		for _, w := range siteACMEWebroots(site) {
+			rootDirs = append(rootDirs, fmt.Sprintf("install -d -o root -g root -m 00755 %s", shQuote(w)))
 		}
 		// shared/ and shared/tmp live INSIDE deploy_path, which the site user
 		// owns — a root-run install -d there is racy by construction: the probe

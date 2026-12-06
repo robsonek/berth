@@ -254,18 +254,20 @@ func stubSiteTreeFresh(f *bssh.FakeRunner, deployPath string) {
 
 // stubAppDirsFresh stubs every probe and mutation of a clean single-site
 // Apply: symlink probes, ancestry, absent owner probes, the group-membership
-// probe, and the four directory commands.
+// probe, and the directory commands (one ACME webroot per cert unit).
 func stubAppDirsFresh(f *bssh.FakeRunner, s *config.Server) {
 	for _, site := range s.Sites {
 		user := s.SiteUser(site)
 		f.On(noSymlinkCmd(site.DeployPath+"/shared/tmp"), bssh.Result{ExitCode: 0})
-		f.On(noSymlinkCmd(acmeWebroot(site.Domain)), bssh.Result{ExitCode: 0})
 		stubSiteTreeAbsent(f, site.DeployPath)
 		f.On(groupProbeCmd(user), bssh.Result{Stdout: user + "\n"})
 		f.On(fmt.Sprintf("install -d -o %s -g www-data -m 00710 %s", user, shQuote(site.DeployPath)), bssh.Result{})
 		f.On(fmt.Sprintf("sudo -u %s install -d -g %s -m 00700 %s", user, user, shQuote(site.DeployPath+"/shared")), bssh.Result{})
 		f.On(fmt.Sprintf("sudo -u %s install -d -g %s -m 00700 %s", user, user, shQuote(site.DeployPath+"/shared/tmp")), bssh.Result{})
-		f.On(fmt.Sprintf("install -d -o root -g root -m 00755 %s", shQuote(acmeWebroot(site.Domain))), bssh.Result{})
+		for _, u := range site.CertUnits() {
+			f.On(noSymlinkCmd(acmeWebroot(u.Key)), bssh.Result{ExitCode: 0})
+			f.On(fmt.Sprintf("install -d -o root -g root -m 00755 %s", shQuote(acmeWebroot(u.Key))), bssh.Result{})
+		}
 	}
 	stubSafeAncestry(f, "/", "/var", "/var/www", "/var/www/berth-acme")
 }
@@ -572,6 +574,127 @@ func TestAppDirsRefusesNonMemberAccount(t *testing.T) {
 		}
 		if err == nil || !strings.Contains(err.Error(), "usermod -aG") {
 			t.Fatalf("%s: err = %v, want the membership refusal to surface", phase, err)
+		}
+	}
+}
+
+// aliasAppdirsServer is appdirsServer with one alias group; its key (first
+// name) shop.example.net names the group's ACME webroot.
+func aliasAppdirsServer() *config.Server {
+	s := appdirsServer()
+	s.Sites[0].Aliases = []config.SiteAlias{{Names: []string{"shop.example.net", "www.shop.example.net"}}}
+	return s
+}
+
+// stubAppDirsConverged stubs every Check probe of a converged single-site
+// host: guards pass, the deploy tree is owned and every ACME webroot (one per
+// cert unit) is root:root 755.
+func stubAppDirsConverged(f *bssh.FakeRunner, s *config.Server) {
+	site := s.Sites[0]
+	stubSafeAncestry(f, "/", "/var", "/var/www", "/var/www/berth-acme")
+	f.On(noSymlinkCmd(site.DeployPath+"/shared/tmp"), bssh.Result{ExitCode: 0})
+	stubSiteTreeOwned(f, site.DeployPath, "deploy")
+	f.On(groupProbeCmd("deploy"), bssh.Result{Stdout: "deploy\n"})
+	f.On("stat -c '%U:%G %a' "+shQuote(site.DeployPath), bssh.Result{Stdout: "deploy:www-data 710\n"})
+	f.On("stat -c '%U:%G %a' "+shQuote(site.DeployPath+"/shared"), bssh.Result{Stdout: "deploy:deploy 700\n"})
+	f.On("stat -c '%U:%G %a' "+shQuote(site.DeployPath+"/shared/tmp"), bssh.Result{Stdout: "deploy:deploy 700\n"})
+	for _, u := range site.CertUnits() {
+		f.On(noSymlinkCmd(acmeWebroot(u.Key)), bssh.Result{ExitCode: 0})
+		f.On("stat -c '%U:%G %a' "+shQuote(acmeWebroot(u.Key)), bssh.Result{Stdout: "root:root 755\n"})
+	}
+}
+
+// indexOfCall returns the position of the first call running exactly cmd, or
+// -1 when it never ran.
+func indexOfCall(f *bssh.FakeRunner, cmd string) int {
+	for i, c := range f.Calls() {
+		if c.Cmd == cmd {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestAppDirsCheckSatisfiedWithAliasWebroot(t *testing.T) {
+	s := aliasAppdirsServer()
+	f := bssh.NewFakeRunner()
+	stubAppDirsConverged(f, s)
+	cr, err := AppDirs().Check(context.Background(), provision.RunCtx{}, s, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cr.Satisfied {
+		t.Fatalf("expected satisfied when every webroot is root:root 755; got %+v", cr)
+	}
+	if indexOfCall(f, "stat -c '%U:%G %a' "+shQuote("/var/www/berth-acme/shop.example.net")) < 0 {
+		t.Errorf("Check never probed the alias group's webroot; calls:\n%s", strings.Join(callCmds(f), "\n"))
+	}
+}
+
+func TestAppDirsCheckUnsatisfiedWhenAliasWebrootMissing(t *testing.T) {
+	s := aliasAppdirsServer()
+	f := bssh.NewFakeRunner()
+	stubAppDirsConverged(f, s)
+	// Every primary directory is fine; only the alias group's webroot is absent.
+	f.On("stat -c '%U:%G %a' "+shQuote("/var/www/berth-acme/shop.example.net"), bssh.Result{ExitCode: 1, Stderr: "No such file or directory"})
+	cr, err := AppDirs().Check(context.Background(), provision.RunCtx{}, s, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.Satisfied {
+		t.Fatal("expected unsatisfied when the alias group's webroot is missing")
+	}
+	if !strings.Contains(cr.Reason, "/var/www/berth-acme/shop.example.net") {
+		t.Errorf("Reason = %q, want it to name the alias webroot", cr.Reason)
+	}
+}
+
+func TestAppDirsApplyCreatesAliasWebroot(t *testing.T) {
+	s := aliasAppdirsServer()
+	f := bssh.NewFakeRunner()
+	stubAppDirsFresh(f, s)
+	if err := AppDirs().Apply(context.Background(), provision.RunCtx{}, s, f); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	create := "install -d -o root -g root -m 00755 '/var/www/berth-acme/shop.example.net'"
+	at := indexOfCall(f, create)
+	if at < 0 {
+		t.Fatalf("Apply did not run %q; calls:\n%s", create, strings.Join(callCmds(f), "\n"))
+	}
+	for _, guard := range []string{
+		safeAncestryCmd("/", "/var", "/var/www", "/var/www/berth-acme"),
+		noSymlinkCmd("/var/www/berth-acme/shop.example.net"),
+	} {
+		if g := indexOfCall(f, guard); g < 0 || g > at {
+			t.Errorf("guard %q must run before %q (guard at %d, create at %d)", guard, create, g, at)
+		}
+	}
+	// The primary's webroot is still created, ahead of the alias group's.
+	if p := indexOfCall(f, "install -d -o root -g root -m 00755 '/var/www/berth-acme/app.example.com'"); p < 0 || p > at {
+		t.Errorf("primary webroot create at %d, want it before the alias group's at %d", p, at)
+	}
+}
+
+func TestAppDirsRefusesSymlinkedAliasWebroot(t *testing.T) {
+	s := aliasAppdirsServer()
+	for _, phase := range []string{"check", "apply"} {
+		f := bssh.NewFakeRunner()
+		stubAppDirsFresh(f, s)
+		// A component of the alias group's webroot is a symlink.
+		f.On(noSymlinkCmd("/var/www/berth-acme/shop.example.net"), bssh.Result{ExitCode: 1})
+		var err error
+		if phase == "check" {
+			_, err = AppDirs().Check(context.Background(), provision.RunCtx{}, s, f)
+		} else {
+			err = AppDirs().Apply(context.Background(), provision.RunCtx{}, s, f)
+		}
+		if err == nil || !strings.Contains(err.Error(), "symlink") || !strings.Contains(err.Error(), "/var/www/berth-acme/shop.example.net") {
+			t.Fatalf("%s: err = %v, want a symlink refusal naming the alias webroot", phase, err)
+		}
+		for _, c := range f.Calls() {
+			if strings.HasPrefix(c.Cmd, "install -d") {
+				t.Errorf("%s: no install -d may run once a symlink is detected; ran %q", phase, c.Cmd)
+			}
 		}
 	}
 }

@@ -87,6 +87,12 @@ context passed to `hostlock.Run` (or a parent of it), never only one derived
 inside `fn`: the ssh layer's cancel may close the connection, which ends the
 lock too, and with a live parent that reads as a lost lock.
 
+**The `site` step and the `tls` swap must render a vhost byte for byte
+alike** — both go through one renderer, and any input not derived from static
+config (HSTS from certificate presence, say) can make every `site` run see
+endless drift. With alias groups the rule spans the whole vhost file, and
+every group's blocks are cert-aware on their own.
+
 **Do not "harden" TLS or SSH by pinning key-exchange lists.** The HTTPS
 vhosts set no `ssl_ecdh_curve` on purpose: with OpenSSL 3.5+, which the
 `nginx` step requires (`nginx -V`), the default list leads with the hybrid

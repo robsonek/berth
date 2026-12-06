@@ -10,9 +10,10 @@ import (
 	bssh "github.com/robsonek/berth/internal/ssh"
 )
 
-// certPath is the fullchain the provisioning steps write, built from the
+// certPath is the fullchain the provisioning steps write for one cert unit
+// (a site's own domain or one of its alias groups), built from the
 // single-sourced derivation rather than re-assembled here.
-func certPath(site config.Site) string { return config.CertDir(site) + "/fullchain.pem" }
+func certPath(u config.CertUnit) string { return config.UnitCertDir(u) + "/fullchain.pem" }
 
 // certsCmd reads every certificate's notAfter in one round trip. A missing
 // file yields an empty second field rather than an error, so one un-issued
@@ -26,17 +27,25 @@ func certsCmd(paths []string) string {
 		`; do printf '%s\t%s\n' "$c" "$(openssl x509 -enddate -noout -in "$c" 2>/dev/null)"; done`
 }
 
+// probeCerts reads every SSL site's certificates in one round trip: each
+// site's own, then its alias groups', in config order. The result is keyed by
+// cert unit key — the site's domain for its own certificate, the group's
+// first name for an alias group (hostnames are unique across the config, so
+// keys never collide). A non-SSL site's groups are plain HTTP like the site
+// and are not probed.
 func probeCerts(ctx context.Context, r bssh.Runner, s *config.Server, hostTime time.Time) (map[string]CertStatus, error) {
 	out := map[string]CertStatus{}
 	var paths []string
-	byPath := map[string]config.Site{}
+	byPath := map[string]config.CertUnit{}
 	for _, site := range s.Sites {
 		if !site.SSL {
 			continue
 		}
-		p := certPath(site)
-		paths = append(paths, p)
-		byPath[p] = site
+		for _, u := range site.CertUnits() {
+			p := certPath(u)
+			paths = append(paths, p)
+			byPath[p] = u
+		}
 	}
 	if len(paths) == 0 {
 		return out, nil
@@ -61,11 +70,11 @@ func probeCerts(ctx context.Context, r bssh.Runner, s *config.Server, hostTime t
 		if len(parts) != 2 {
 			continue
 		}
-		site, ok := byPath[parts[0]]
+		u, ok := byPath[parts[0]]
 		if !ok {
 			continue
 		}
-		cs := CertStatus{Mode: site.CertMode()}
+		cs := CertStatus{Mode: u.Mode}
 		if raw := strings.TrimPrefix(strings.TrimSpace(parts[1]), "notAfter="); raw != "" && raw != strings.TrimSpace(parts[1]) {
 			// openssl prints e.g. "Sep 28 07:31:00 2026 GMT".
 			if na, err := time.Parse("Jan _2 15:04:05 2006 MST", raw); err == nil {
@@ -75,7 +84,7 @@ func probeCerts(ctx context.Context, r bssh.Runner, s *config.Server, hostTime t
 				cs.DaysLeft = &days
 			}
 		}
-		out[site.Domain] = cs
+		out[u.Key] = cs
 	}
 	return out, nil
 }

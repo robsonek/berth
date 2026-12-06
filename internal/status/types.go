@@ -25,9 +25,10 @@ type Manifest struct {
 	ProvisionedAt time.Time `json:"provisioned_at"`
 }
 
-// CertStatus describes one site's TLS certificate. Mode mirrors
-// config.Site.CertMode(); Present is false when no certificate file exists,
-// in which case NotAfter and DaysLeft are nil rather than zero.
+// CertStatus describes one TLS certificate: a site's own or one alias
+// group's. Mode mirrors the cert unit's effective mode (config.Site.CertMode()
+// for the site's own); Present is false when no certificate file exists, in
+// which case NotAfter and DaysLeft are nil rather than zero.
 type CertStatus struct {
 	Mode     string     `json:"mode"`
 	Present  bool       `json:"present"`
@@ -52,11 +53,23 @@ type BackupStatus struct {
 	Stale   bool       `json:"stale"`
 }
 
-// SiteStatus is the per-site slice of a host's state.
+// AliasStatus is one alias group of a site: its names (the first is the
+// group's key) and its own certificate, never shared with the site's domain
+// or another group. Cert.Mode is empty when the site declares no TLS, as for
+// the site's own Cert.
+type AliasStatus struct {
+	Names []string   `json:"names"`
+	Cert  CertStatus `json:"cert"`
+}
+
+// SiteStatus is the per-site slice of a host's state. Aliases lists the
+// site's alias groups in config order; it is omitted for a site without any,
+// so such a site serializes exactly as before the field existed.
 type SiteStatus struct {
-	Domain string       `json:"domain"`
-	Cert   CertStatus   `json:"cert"`
-	Backup BackupStatus `json:"backup"`
+	Domain  string        `json:"domain"`
+	Cert    CertStatus    `json:"cert"`
+	Backup  BackupStatus  `json:"backup"`
+	Aliases []AliasStatus `json:"aliases,omitempty"`
 }
 
 // Service is one systemd unit's state. Enabled without Active means it will

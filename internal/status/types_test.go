@@ -2,6 +2,7 @@ package status
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"os"
 	"testing"
@@ -83,5 +84,51 @@ func TestNeverProvisionedHostOmitsOptionalFields(t *testing.T) {
 		if bytes.Contains(buf.Bytes(), []byte(forbidden)) {
 			t.Errorf("output contains %q for a never-provisioned host:\n%s", forbidden, buf.String())
 		}
+	}
+}
+
+// status --json is a SemVer-covered contract: a site without alias groups
+// must serialize exactly as before the field existed — no "aliases" key, not
+// even an empty list.
+func TestStatusJSONOmitsAliasesWhenNone(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteJSON(&buf, sampleFleet()); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	if !bytes.Contains(buf.Bytes(), []byte(`"domain": "app.example.com"`)) {
+		t.Fatalf("fixture lost its site:\n%s", buf.String())
+	}
+	if bytes.Contains(buf.Bytes(), []byte(`"aliases"`)) {
+		t.Errorf("a site without alias groups must carry no aliases key:\n%s", buf.String())
+	}
+}
+
+// The additive shape a script reads for a site with alias groups: one object
+// per group, in config order, with its names and its own certificate.
+func TestStatusJSONAliasShape(t *testing.T) {
+	notAfter := time.Date(2026, 9, 28, 7, 31, 0, 0, time.UTC)
+	days := 61
+	site := SiteStatus{
+		Domain: "app.example.com",
+		Cert:   CertStatus{Mode: "letsencrypt"},
+		Aliases: []AliasStatus{
+			{Names: []string{"shop.example.net", "www.shop.example.net"},
+				Cert: CertStatus{Mode: "letsencrypt", Present: true, NotAfter: &notAfter, DaysLeft: &days}},
+			{Names: []string{"preview.example.net"}, Cert: CertStatus{Mode: "selfsigned"}},
+		},
+	}
+	got, err := json.Marshal(site)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	const want = `{"domain":"app.example.com",` +
+		`"cert":{"mode":"letsencrypt","present":false},` +
+		`"backup":{"enabled":false,"dir":"","count":0,"bytes":0,"stale":false},` +
+		`"aliases":[` +
+		`{"names":["shop.example.net","www.shop.example.net"],` +
+		`"cert":{"mode":"letsencrypt","present":true,"not_after":"2026-09-28T07:31:00Z","days_left":61}},` +
+		`{"names":["preview.example.net"],"cert":{"mode":"selfsigned","present":false}}]}`
+	if string(got) != want {
+		t.Errorf("alias JSON shape changed.\n got: %s\nwant: %s", got, want)
 	}
 }

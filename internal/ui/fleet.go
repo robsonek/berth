@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/robsonek/berth/internal/status"
@@ -95,11 +96,12 @@ func writeHostDetail(w *bytes.Buffer, h status.HostStatus) {
 	}
 	fmt.Fprintln(w, "\nSITES")
 	for _, s := range h.Sites {
-		expiry := "no certificate"
-		if s.Cert.NotAfter != nil && s.Cert.DaysLeft != nil {
-			expiry = fmt.Sprintf("%s (%dd)", s.Cert.NotAfter.Format("2006-01-02"), *s.Cert.DaysLeft)
+		fmt.Fprintf(w, "  %s\t%s\t%s\n", SanitizeCell(s.Domain), SanitizeCell(s.Cert.Mode), certExpiry(s.Cert))
+		// Each alias group right under its site, in the same columns: its
+		// names (the first is the group's key) and its own certificate.
+		for _, a := range s.Aliases {
+			fmt.Fprintf(w, "  %s\t%s\t%s\n", SanitizeCell(strings.Join(a.Names, " ")), SanitizeCell(a.Cert.Mode), certExpiry(a.Cert))
 		}
-		fmt.Fprintf(w, "  %s\t%s\t%s\n", SanitizeCell(s.Domain), SanitizeCell(s.Cert.Mode), expiry)
 	}
 	fmt.Fprintln(w, "\nSERVICES")
 	for _, sv := range h.Services {
@@ -147,6 +149,14 @@ func writeHostDetail(w *bytes.Buffer, h status.HostStatus) {
 		}
 		fmt.Fprintf(w, "\nOFFSITE %s\n", SanitizeCell(when))
 	}
+}
+
+// certExpiry is the drill-down's expiry column for one certificate.
+func certExpiry(c status.CertStatus) string {
+	if c.NotAfter == nil || c.DaysLeft == nil {
+		return "no certificate"
+	}
+	return fmt.Sprintf("%s (%dd)", c.NotAfter.Format("2006-01-02"), *c.DaysLeft)
 }
 
 // resultsMsg carries a completed sweep back into the event loop, tagged with

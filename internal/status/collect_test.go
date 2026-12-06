@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,6 +133,88 @@ func TestCollectHostKeepsConfigFactsWhenProbesFail(t *testing.T) {
 	}
 	if site.Backup.Newest != nil || site.Backup.Count != 0 {
 		t.Errorf("backup facts the probe never delivered must stay unknown: %+v", site.Backup)
+	}
+}
+
+// Alias groups follow the site's seed-then-overlay contract: names and mode
+// come from the CONFIG, the probe only adds what it found. A group the probe
+// did not answer — or a probe that failed outright — leaves a declared-but-
+// missing certificate, never "no TLS".
+func TestCollectSeedsAliasStatusFromConfig(t *testing.T) {
+	s := collectSrv()
+	s.Sites[0].Aliases = []config.SiteAlias{
+		{Names: []string{"shop.example.net", "www.shop.example.net"}},
+		{Names: []string{"preview.example.net"}, SSLMode: "selfsigned"},
+	}
+	cmd := certsCmd([]string{
+		"/etc/letsencrypt/live/app.example.com/fullchain.pem",
+		"/etc/letsencrypt/live/shop.example.net/fullchain.pem",
+		"/etc/ssl/berth/preview.example.net/fullchain.pem",
+	})
+	f := stubHost(s)
+	f.On(cmd, bssh.Result{Stdout: "" +
+		"/etc/letsencrypt/live/app.example.com/fullchain.pem\tnotAfter=Sep 28 07:31:00 2026 GMT\n" +
+		"/etc/ssl/berth/preview.example.net/fullchain.pem\tnotAfter=Sep 28 07:31:00 2026 GMT\n"})
+
+	got := CollectHost(context.Background(), "servers/prod.yml", s, f, nil, nil, false)
+	if len(got.ProbeErrors) != 0 || len(got.Sites) != 1 {
+		t.Fatalf("host = %+v, want one site and no probe errors", got)
+	}
+	site := got.Sites[0]
+	if !site.Cert.Present {
+		t.Errorf("site cert = %+v, want present", site.Cert)
+	}
+	if len(site.Aliases) != 2 {
+		t.Fatalf("aliases = %+v, want both groups in config order", site.Aliases)
+	}
+	shop := site.Aliases[0]
+	if !slices.Equal(shop.Names, []string{"shop.example.net", "www.shop.example.net"}) {
+		t.Errorf("group names = %v, want the configured list", shop.Names)
+	}
+	if shop.Cert.Mode != "letsencrypt" || shop.Cert.Present || shop.Cert.NotAfter != nil || shop.Cert.DaysLeft != nil {
+		t.Errorf("unanswered group cert = %+v, want declared letsencrypt, absent, no dates", shop.Cert)
+	}
+	if preview := site.Aliases[1]; preview.Cert.Mode != "selfsigned" || !preview.Cert.Present {
+		t.Errorf("answered group cert = %+v, want present selfsigned", preview.Cert)
+	}
+
+	// The same seed must survive a probe that failed outright.
+	f.On(cmd, bssh.Result{ExitCode: 1, Stderr: "sudo: a password is required\n"})
+	got = CollectHost(context.Background(), "servers/prod.yml", s, f, nil, nil, false)
+	if len(got.ProbeErrors) != 1 || len(got.Sites) != 1 || len(got.Sites[0].Aliases) != 2 {
+		t.Fatalf("host = %+v, want the cert failure recorded and both groups kept", got)
+	}
+	for i, want := range []string{"letsencrypt", "selfsigned"} {
+		if c := got.Sites[0].Aliases[i].Cert; c.Mode != want || c.Present {
+			t.Errorf("group %d cert after a failed probe = %+v, want declared %s, absent", i, c, want)
+		}
+	}
+}
+
+// A non-SSL site's groups are plain HTTP like the site itself: listed with
+// their names, an empty mode ("no TLS", exactly as the site's own cert), and
+// never probed.
+func TestCollectAliasesOfNonSSLSiteDeclareNoTLS(t *testing.T) {
+	s := collectSrv()
+	s.Sites[0].SSL = false
+	s.Sites[0].Aliases = []config.SiteAlias{{Names: []string{"shop.example.net"}}}
+	f := stubHost(s)
+
+	got := CollectHost(context.Background(), "servers/prod.yml", s, f, nil, nil, false)
+	if len(got.ProbeErrors) != 0 || len(got.Sites) != 1 {
+		t.Fatalf("host = %+v, want one site and no probe errors", got)
+	}
+	al := got.Sites[0].Aliases
+	if len(al) != 1 || !slices.Equal(al[0].Names, []string{"shop.example.net"}) {
+		t.Fatalf("aliases = %+v, want the configured group", al)
+	}
+	if al[0].Cert != (CertStatus{}) {
+		t.Errorf("group cert = %+v, want the zero value (no TLS)", al[0].Cert)
+	}
+	for _, c := range f.Calls() {
+		if strings.Contains(c.Cmd, "openssl") {
+			t.Errorf("a non-SSL site's groups must not be probed: %q", c.Cmd)
+		}
 	}
 }
 
