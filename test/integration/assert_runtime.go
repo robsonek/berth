@@ -6,13 +6,16 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -235,20 +238,17 @@ func phpPathServes(host, domain string, useHTTPS, insecureTLS bool) bool {
 		resp.StatusCode != http.StatusGatewayTimeout
 }
 
-// siteCertInstalled reports whether the site's certificate is actually present
-// on the host, probing the same fullchain path the cert-aware site step keys
-// its vhost rendering on (mirrors the steps package's certDir/certFullchainPath:
-// self-signed under /etc/ssl/berth/<domain>, Let's Encrypt under
-// /etc/letsencrypt/live/<domain>).
-func siteCertInstalled(ctx context.Context, t *testing.T, c *bssh.Client, site config.Site) bool {
+// unitCertInstalled reports whether a cert unit's certificate (a site's own,
+// or one alias group's) is actually present on the host, probing the same
+// fullchain path the cert-aware site step keys each server block set on:
+// config.UnitCertDir, i.e. self-signed under /etc/ssl/berth/<key>, Let's
+// Encrypt under /etc/letsencrypt/live/<key>, where a site's own key is its
+// domain and a group's is its first name.
+func unitCertInstalled(ctx context.Context, t *testing.T, c *bssh.Client, u config.CertUnit) bool {
 	t.Helper()
-	dir := "/etc/letsencrypt/live/" + site.Domain
-	if site.CertMode() == "selfsigned" {
-		dir = "/etc/ssl/berth/" + site.Domain
-	}
-	res, err := c.Run(ctx, "test -e "+shQuote(dir+"/fullchain.pem"), nil)
+	res, err := c.Run(ctx, "test -e "+shQuote(config.UnitCertDir(u)+"/fullchain.pem"), nil)
 	if err != nil {
-		t.Fatalf("%s: probe cert presence: %v", site.Domain, err)
+		t.Fatalf("%s: probe cert presence: %v", u.Key, err)
 	}
 	return res.ExitCode == 0
 }
@@ -280,10 +280,21 @@ func insecureHTTPSProbes(selfSigned, sslExplicit, sslStaging bool) bool {
 // relaxation.
 func siteHTTPSProbe(ctx context.Context, t *testing.T, c *bssh.Client, site config.Site, sslExplicit bool) (useHTTPS, insecureTLS bool) {
 	t.Helper()
-	if !site.SSL || !siteCertInstalled(ctx, t, c, site) {
+	return unitHTTPSProbe(ctx, t, c, site, site.CertUnits()[0], sslExplicit)
+}
+
+// unitHTTPSProbe is siteHTTPSProbe for one cert unit of the site: its own
+// domain or an alias group. Each group's server blocks are cert-aware on
+// their own, so the scheme comes from THAT unit's on-host certificate, and
+// the trust decision from its effective mode (a self-signed group of a Let's
+// Encrypt site is untrusted, a Let's Encrypt group of a self-signed site is
+// CA-verified on a real-DNS run) — never from the site's mode.
+func unitHTTPSProbe(ctx context.Context, t *testing.T, c *bssh.Client, site config.Site, u config.CertUnit, sslExplicit bool) (useHTTPS, insecureTLS bool) {
+	t.Helper()
+	if !site.SSL || !unitCertInstalled(ctx, t, c, u) {
 		return false, false
 	}
-	return true, insecureHTTPSProbes(site.CertMode() == "selfsigned", sslExplicit,
+	return true, insecureHTTPSProbes(u.Mode == "selfsigned", sslExplicit,
 		os.Getenv("BERTH_TEST_SSL_STAGING") == "true")
 }
 
@@ -295,14 +306,14 @@ func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) 
 // assertSiteServesOwnContent stages a tenant-unique PHP marker under the site's
 // docroot, fetches it through the host address while forcing the tenant's identity
 // (HTTP Host header; SNI ServerName over TLS), and requires the EXACT marker back.
-// A status code cannot prove which vhost answered (berth writes no default_server,
-// so nginx answers with the FIRST vhost for any unmatched name, and every SSL vhost
-// 301s identically), so only tenant-unique content proves routing — and because the
-// marker is executed by PHP-FPM, the response also proves the request hit THIS
-// site's pool/socket, not a sibling's. Over TLS the peer certificate's DNS SANs
-// must additionally include the domain, proving SNI selected the tenant's
-// certificate (berth's self-signed certs carry the domain SAN, so this holds under
-// insecureTLS too).
+// A status code cannot prove which vhost answered (without reject_unknown_hosts
+// berth writes no default_server, so nginx answers with the FIRST vhost for any
+// unmatched name; and every SSL vhost 301s identically), so only tenant-unique
+// content proves routing — and because the marker is executed by PHP-FPM, the
+// response also proves the request hit THIS site's pool/socket, not a sibling's.
+// Over TLS the peer certificate's DNS SANs must additionally include the domain,
+// proving SNI selected the tenant's certificate (berth's self-signed certs carry
+// the domain SAN, so this holds under insecureTLS too).
 //
 // The split for SSL sites is deliberate: their HTTP side 301s to HTTPS by design,
 // and the redirect echoes the REQUEST $host — identical for every vhost — so an
@@ -311,27 +322,41 @@ func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) 
 // cert-aware site step keeps the HTTP-only vhost) prove routing over HTTP.
 func assertSiteServesOwnContent(ctx context.Context, t *testing.T, c *bssh.Client, srv *config.Server, site config.Site, useHTTPS, insecureTLS bool) {
 	t.Helper()
-	marker := "berth-tenant-" + config.PoolName(site.Domain)
+	marker := tenantMarker(site)
 	leaf, cleanup := stageTenantPHP(ctx, t, c, srv, site, "<?php echo '"+marker+"';\n")
 	defer cleanup()
+	assertServesMarker(ctx, t, srv, site.Domain, site.Domain, useHTTPS, insecureTLS, leaf, marker)
+}
 
-	resp, err := tenantGET(ctx, srv, site, useHTTPS, insecureTLS, leaf, nil)
+// tenantMarker is the tenant-unique body a site's staged probe echoes.
+func tenantMarker(site config.Site) string { return "berth-tenant-" + config.PoolName(site.Domain) }
+
+// assertServesMarker GETs the staged /<leaf> through the host address as
+// host (HTTP Host header; SNI ServerName over TLS) and requires exactly 200
+// and marker back. Over TLS the peer certificate must be valid for host,
+// proving SNI selected that name's certificate (berth's self-signed certs
+// carry every name as a SAN, so this holds under insecureTLS too), and the
+// key exchange must be the hybrid post-quantum group over TLS 1.3. label
+// prefixes every failure.
+func assertServesMarker(ctx context.Context, t *testing.T, srv *config.Server, label, host string, useHTTPS, insecureTLS bool, leaf, marker string) {
+	t.Helper()
+	resp, err := tenantGET(ctx, srv, host, useHTTPS, insecureTLS, leaf, nil)
 	if err != nil {
-		t.Errorf("%s: GET /%s (Host %s): %v", site.Domain, leaf, site.Domain, err)
+		t.Errorf("%s: GET /%s (Host %s): %v", label, leaf, host, err)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	t.Logf("GET /%s (Host %s) -> %d %q", leaf, site.Domain, resp.StatusCode, body)
+	t.Logf("GET /%s (Host %s) -> %d %q", leaf, host, resp.StatusCode, body)
 	if resp.StatusCode != http.StatusOK || string(body) != marker {
 		t.Errorf("%s: want 200 %q, got %d %q — tenant routing or pool selection is broken",
-			site.Domain, marker, resp.StatusCode, body)
+			label, marker, resp.StatusCode, body)
 	}
 	if useHTTPS {
 		if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
-			t.Errorf("%s: no TLS peer certificate", site.Domain)
-		} else if err := resp.TLS.PeerCertificates[0].VerifyHostname(site.Domain); err != nil {
-			t.Errorf("%s: SNI served a certificate not valid for the domain: %v", site.Domain, err)
+			t.Errorf("%s: no TLS peer certificate", label)
+		} else if err := resp.TLS.PeerCertificates[0].VerifyHostname(host); err != nil {
+			t.Errorf("%s: SNI served a certificate not valid for the domain: %v", label, err)
 		}
 		// The key exchange must be the hybrid post-quantum group: berth's
 		// vhosts set no ssl_ecdh_curve, so nginx uses OpenSSL's default list,
@@ -339,21 +364,174 @@ func assertSiteServesOwnContent(ctx context.Context, t *testing.T, c *bssh.Clien
 		// nginx step requires. Go's client offers it by default.
 		if st := resp.TLS; st != nil && (st.Version != tls.VersionTLS13 || st.CurveID != tls.X25519MLKEM768) {
 			t.Errorf("%s: TLS key exchange %s over %s, want the hybrid post-quantum %s over TLS 1.3",
-				site.Domain, st.CurveID, tls.VersionName(st.Version), tls.X25519MLKEM768)
+				label, st.CurveID, tls.VersionName(st.Version), tls.X25519MLKEM768)
 		}
 	}
 }
 
-// tenantGET fetches /<leaf> through the host address while forcing the
-// tenant's identity (HTTP Host header; SNI ServerName over TLS), never
-// following redirects. Extra request headers come from hdr; a nil map sends
-// Go's defaults. The caller closes the body.
-func tenantGET(ctx context.Context, srv *config.Server, site config.Site, useHTTPS, insecureTLS bool, leaf string, hdr http.Header) (*http.Response, error) {
+// assertAliasesServeSiteContent proves every alias name of the site reaches
+// the site itself: the site's tenant-unique PHP marker is staged once and
+// demanded back through the host address under each alias name (Host header;
+// SNI over TLS), so the answer proves both the routing and the site's own
+// pool. Each group is probed on the scheme ITS certificate state serves and
+// trusted per ITS effective mode (unitHTTPSProbe); over TLS the peer
+// certificate must be valid for that very name and the key exchange the
+// hybrid post-quantum group (assertServesMarker).
+//
+// A group of an SSL site without a certificate keeps its HTTP-only server
+// block, so it is probed over HTTP. That absence is legitimate only on a
+// skip-ssl run or for a Let's Encrypt group with a name that does not
+// resolve to the host (the tls step skips such a group with a warning) — it
+// is then logged; after a TLS run anything else is a failure.
+func assertAliasesServeSiteContent(ctx context.Context, t *testing.T, c *bssh.Client, srv *config.Server, site config.Site, skipSSL, sslExplicit bool) {
+	t.Helper()
+	units := aliasUnits(site)
+	if len(units) == 0 {
+		return
+	}
+	marker := tenantMarker(site)
+	leaf, cleanup := stageTenantPHP(ctx, t, c, srv, site, "<?php echo '"+marker+"';\n")
+	defer cleanup()
+	for _, u := range units {
+		useHTTPS, insecureTLS := unitHTTPSProbe(ctx, t, c, site, u, sslExplicit)
+		if site.SSL && !useHTTPS {
+			if why, ok := certAbsenceExplained(u, srv.Host, skipSSL); ok {
+				t.Logf("%s: alias group %s has no certificate (%s); HTTPS not probed, its names are probed over HTTP", site.Domain, u.Key, why)
+			} else {
+				t.Errorf("%s: alias group %s (%s) has no certificate at %s after a TLS run", site.Domain, u.Key, u.Mode, config.UnitCertDir(u))
+			}
+		}
+		for _, name := range u.Names {
+			assertServesMarker(ctx, t, srv, site.Domain+" alias "+name, name, useHTTPS, insecureTLS, leaf, marker)
+		}
+	}
+}
+
+// unknownHost is a name no config can serve: .invalid is reserved (RFC 6761)
+// and never resolves, so only the catch-all default server can answer it.
+const unknownHost = "unknown.invalid"
+
+// assertUnknownHostRefused proves the catch-all default server of
+// nginx.reject_unknown_hosts, through the host address: on :80 a request for
+// an unknown Host — or with no Host header at all — gets no HTTP response
+// (return 444 closes the connection), and on :443 a TLS handshake with an
+// unknown SNI — or with no SNI, as a scan by bare address sends — fails
+// before the server presents any certificate (ssl_reject_handshake). HTTP/3
+// is not checked here: the module has no QUIC client, and the live gate
+// checks the QUIC listener with curl. A no-op without the knob.
+func assertUnknownHostRefused(ctx context.Context, t *testing.T, srv *config.Server) {
+	t.Helper()
+	if !srv.Nginx.RejectUnknownHosts {
+		return
+	}
+	httpAddr := net.JoinHostPort(srv.Host, "80")
+	for _, p := range []struct{ label, request string }{
+		{"Host " + unknownHost, "GET / HTTP/1.1\r\nHost: " + unknownHost + "\r\nConnection: close\r\n\r\n"},
+		{"no Host header", "GET / HTTP/1.0\r\n\r\n"},
+	} {
+		if err := plainHTTPRefused(ctx, httpAddr, p.request); err != nil {
+			t.Errorf("reject_unknown_hosts: %s, %s: %v", httpAddr, p.label, err)
+		} else {
+			t.Logf("reject_unknown_hosts: %s, %s: connection closed without a response", httpAddr, p.label)
+		}
+	}
+	tlsAddr := net.JoinHostPort(srv.Host, "443")
+	for _, sni := range []string{unknownHost, ""} {
+		label := "SNI " + sni
+		if sni == "" {
+			label = "no SNI"
+		}
+		if why, err := tlsHandshakeRefused(ctx, tlsAddr, sni); err != nil {
+			t.Errorf("reject_unknown_hosts: %s, %s: %v", tlsAddr, label, err)
+		} else {
+			t.Logf("reject_unknown_hosts: %s, %s: handshake refused without a certificate (%s)", tlsAddr, label, why)
+		}
+	}
+}
+
+// probeTimeout bounds each refusal probe's connect and exchange: the
+// catch-all answers at once, by closing or by an alert.
+const probeTimeout = 10 * time.Second
+
+// plainHTTPRefused sends request over a fresh TCP connection to addr and
+// returns nil only when the server closes the connection without sending a
+// single byte back (nginx's return 444; a FIN or an RST). A connect failure
+// is an error, never a refusal: the catch-all must accept the connection,
+// and a closed port would make the probe vacuous.
+func plainHTTPRefused(ctx context.Context, addr, request string) error {
+	d := net.Dialer{Timeout: probeTimeout}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(probeTimeout)); err != nil {
+		return fmt.Errorf("set deadline: %w", err)
+	}
+	if _, err := io.WriteString(conn, request); err != nil {
+		return fmt.Errorf("send request: %w", err)
+	}
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	if n > 0 {
+		return fmt.Errorf("got a response, want the connection closed without one: %q", strings.TrimRight(firstLine(buf[:n]), "\r"))
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+		return nil
+	}
+	return fmt.Errorf("want the connection closed without a response: %w", err)
+}
+
+// tlsHandshakeRefused opens a TCP connection to addr and runs a TLS
+// handshake offering sni as the server name ("" sends no SNI extension, as a
+// client connecting by bare address does). It returns the handshake's error
+// text when the server refused the handshake before presenting any
+// certificate (nginx's ssl_reject_handshake), and an error when the
+// connection could not be opened (a closed port proves nothing), a
+// certificate was presented, or the handshake completed. Verification is
+// skipped on purpose: the question is whether ANY certificate is shown.
+func tlsHandshakeRefused(ctx context.Context, addr, sni string) (refusal string, err error) {
+	d := net.Dialer{Timeout: probeTimeout}
+	raw, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return "", fmt.Errorf("connect: %w", err)
+	}
+	defer func() { _ = raw.Close() }()
+	var presented []*x509.Certificate
+	conn := tls.Client(raw, &tls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: true,
+		// Runs once the server's certificate has been received and parsed,
+		// even with verification skipped; never when the server sent none.
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			presented = cs.PeerCertificates
+			return nil
+		},
+	})
+	hctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	herr := conn.HandshakeContext(hctx)
+	if len(presented) > 0 {
+		return "", fmt.Errorf("the server presented a certificate (subject %q, DNS names %v), want the handshake refused without one",
+			presented[0].Subject.CommonName, presented[0].DNSNames)
+	}
+	if herr == nil {
+		return "", errors.New("the handshake completed, want it refused")
+	}
+	return herr.Error(), nil
+}
+
+// tenantGET fetches /<leaf> through the host address while forcing a
+// served name (HTTP Host header; SNI ServerName over TLS) — a site's domain
+// or one of its alias names — never following redirects. Extra request
+// headers come from hdr; a nil map sends Go's defaults. The caller closes
+// the body.
+func tenantGET(ctx context.Context, srv *config.Server, host string, useHTTPS, insecureTLS bool, leaf string, hdr http.Header) (*http.Response, error) {
 	scheme, port := "http", "80"
 	tr := &http.Transport{}
 	if useHTTPS {
 		scheme, port = "https", "443"
-		tr.TLSClientConfig = &tls.Config{ServerName: site.Domain, InsecureSkipVerify: insecureTLS}
+		tr.TLSClientConfig = &tls.Config{ServerName: host, InsecureSkipVerify: insecureTLS}
 	}
 	cl := &http.Client{Timeout: 10 * time.Second, Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -362,7 +540,7 @@ func tenantGET(ctx context.Context, srv *config.Server, site config.Site, useHTT
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
-	req.Host = site.Domain
+	req.Host = host
 	for k, vs := range hdr {
 		for _, v := range vs {
 			req.Header.Add(k, v)

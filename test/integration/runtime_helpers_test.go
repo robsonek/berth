@@ -3,9 +3,20 @@
 package integration
 
 import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/robsonek/berth/internal/config"
+	"github.com/robsonek/berth/internal/status"
 )
 
 func TestAptProvenanceChecks(t *testing.T) {
@@ -283,5 +294,344 @@ func TestBuildMarkersMatchOnlyUpstream(t *testing.T) {
 				t.Errorf("%s marker matches Debian build %q", name, v)
 			}
 		}
+	}
+}
+
+// TestPlainHTTPRefused pins the :80 refusal verdict: only a connection the
+// server closes without sending a single byte back (nginx's return 444,
+// whether it ends in a FIN or an RST) counts. An HTTP answer and a closed
+// port do not count; a closed port would make the probe vacuous.
+func TestPlainHTTPRefused(t *testing.T) {
+	ctx := context.Background()
+	const req = "GET / HTTP/1.1\r\nHost: unknown.invalid\r\nConnection: close\r\n\r\n"
+
+	for _, reset := range []bool{false, true} {
+		if err := plainHTTPRefused(ctx, closingServer(t, reset), req); err != nil {
+			t.Errorf("server closing without an answer (reset=%v): got %v, want a refusal", reset, err)
+		}
+	}
+
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "app")
+	}))
+	defer hs.Close()
+	if err := plainHTTPRefused(ctx, hs.Listener.Addr().String(), req); err == nil || !strings.Contains(err.Error(), "HTTP/1.1 200") {
+		t.Errorf("server answering HTTP: got %v, want an error quoting the status line", err)
+	}
+
+	if err := plainHTTPRefused(ctx, closedPort(t), req); err == nil {
+		t.Error("closed port: got a refusal, want a connect error")
+	}
+}
+
+// TestTLSHandshakeRefused pins the :443 refusal verdict: the handshake must
+// fail before the server presents any certificate (nginx's
+// ssl_reject_handshake), with or without SNI. A presented certificate, a
+// completed handshake and a closed port are not refusals.
+func TestTLSHandshakeRefused(t *testing.T) {
+	ctx := context.Background()
+	reject := rejectingTLSServer(t)
+	for _, sni := range []string{unknownHost, ""} {
+		why, err := tlsHandshakeRefused(ctx, reject, sni)
+		if err != nil || why == "" {
+			t.Errorf("rejecting server, SNI %q: got (%q, %v), want a refusal with its reason", sni, why, err)
+		}
+	}
+
+	hs := httptest.NewUnstartedServer(http.NotFoundHandler())
+	hs.Config.ErrorLog = log.New(io.Discard, "", 0)
+	hs.StartTLS()
+	defer hs.Close()
+	for _, sni := range []string{unknownHost, ""} {
+		if _, err := tlsHandshakeRefused(ctx, hs.Listener.Addr().String(), sni); err == nil || !strings.Contains(err.Error(), "presented") {
+			t.Errorf("server presenting a certificate, SNI %q: got %v, want an error naming the presented certificate", sni, err)
+		}
+	}
+
+	if _, err := tlsHandshakeRefused(ctx, closedPort(t), unknownHost); err == nil {
+		t.Error("closed port: got a refusal, want a connect error")
+	}
+}
+
+// closingServer accepts one connection on a loopback port, reads the request
+// and closes the connection without answering: with an RST instead of a FIN
+// when reset is set.
+func closingServer(t *testing.T, reset bool) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		buf := make([]byte, 1024)
+		_, _ = conn.Read(buf)
+		if tc, ok := conn.(*net.TCPConn); ok && reset {
+			_ = tc.SetLinger(0)
+		}
+		_ = conn.Close()
+	}()
+	return ln.Addr().String()
+}
+
+// rejectingTLSServer serves TLS on a loopback port and fails every handshake
+// right after the ClientHello, before any certificate is sent.
+func rejectingTLSServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	cfg := &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		return nil, errors.New("no such host")
+	}}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				s := tls.Server(conn, cfg)
+				_ = s.Handshake()
+				_ = s.Close()
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// closedPort returns a loopback address nothing listens on.
+func closedPort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+// stubLookupHost answers lookupHost from table for the test's duration; a
+// name missing from it fails like an NXDOMAIN.
+func stubLookupHost(t *testing.T, table map[string][]string) {
+	t.Helper()
+	orig := lookupHost
+	lookupHost = func(name string) ([]string, error) {
+		if addrs, ok := table[name]; ok {
+			return addrs, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+	}
+	t.Cleanup(func() { lookupHost = orig })
+}
+
+// TestUnresolvedName mirrors the tls step's DNS gate (steps.dnsPointsAtHost):
+// a name passes when it is the host itself or shares an address with it.
+func TestUnresolvedName(t *testing.T) {
+	stubLookupHost(t, map[string][]string{
+		"host.example.com":     {"203.0.113.10"},
+		"203.0.113.10":         {"203.0.113.10"},
+		"shop.example.net":     {"203.0.113.10"},
+		"www.shop.example.net": {"203.0.113.11", "203.0.113.10"},
+		"away.example.org":     {"203.0.113.99"},
+	})
+	cases := []struct {
+		name  string
+		names []string
+		host  string
+		want  string
+	}{
+		{"all-resolve-to-host", []string{"shop.example.net", "www.shop.example.net"}, "host.example.com", ""},
+		{"host-is-an-ip", []string{"shop.example.net"}, "203.0.113.10", ""},
+		{"name-is-the-host", []string{"host.example.com"}, "host.example.com", ""},
+		{"one-points-elsewhere", []string{"shop.example.net", "away.example.org"}, "host.example.com", "away.example.org"},
+		{"one-does-not-resolve", []string{"missing.example.net", "shop.example.net"}, "host.example.com", "missing.example.net"},
+		{"host-does-not-resolve", []string{"shop.example.net"}, "gone.example.org", "shop.example.net"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := unresolvedName(c.names, c.host); got != c.want {
+				t.Errorf("unresolvedName(%v, %q) = %q, want %q", c.names, c.host, got, c.want)
+			}
+		})
+	}
+}
+
+// TestCertAbsenceExplained: an absent alias certificate is legitimate only on
+// a skip-ssl run, or for a Let's Encrypt group with a name the tls step's DNS
+// gate refuses. A self-signed group needs no DNS, so its absence never is.
+func TestCertAbsenceExplained(t *testing.T) {
+	stubLookupHost(t, map[string][]string{
+		"host.example.com": {"203.0.113.10"},
+		"shop.example.net": {"203.0.113.10"},
+		"away.example.org": {"203.0.113.99"},
+	})
+	le := config.CertUnit{Key: "shop.example.net", Names: []string{"shop.example.net"}, Mode: "letsencrypt", Alias: true}
+	away := config.CertUnit{Key: "away.example.org", Names: []string{"away.example.org"}, Mode: "letsencrypt", Alias: true}
+	self := config.CertUnit{Key: "away.example.org", Names: []string{"away.example.org"}, Mode: "selfsigned", Alias: true}
+	cases := []struct {
+		name    string
+		u       config.CertUnit
+		skipSSL bool
+		want    bool
+		mention string
+	}{
+		{"skip-ssl-run", self, true, true, "skip"},
+		{"le-dns-elsewhere", away, false, true, "away.example.org"},
+		{"le-dns-points-here", le, false, false, ""},
+		{"selfsigned-never-needs-dns", self, false, false, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			why, ok := certAbsenceExplained(c.u, "host.example.com", c.skipSSL)
+			if ok != c.want || !strings.Contains(why, c.mention) {
+				t.Errorf("certAbsenceExplained(%s %s, skipSSL=%v) = (%q, %v), want (%v, mentioning %q)",
+					c.u.Mode, c.u.Key, c.skipSSL, why, ok, c.want, c.mention)
+			}
+		})
+	}
+}
+
+// TestAnySiteSelfSignedCountsAliasGroups: a self-signed alias group needs no
+// DNS either, so it alone runs TLS by default; a non-SSL site never counts.
+func TestAnySiteSelfSignedCountsAliasGroups(t *testing.T) {
+	group := func(mode string) []config.SiteAlias {
+		return []config.SiteAlias{{Names: []string{"shop.example.net"}, SSLMode: mode}}
+	}
+	cases := []struct {
+		name string
+		site config.Site
+		want bool
+	}{
+		{"le-site-alone", config.Site{Domain: "app.example.com", SSL: true}, false},
+		{"selfsigned-site", config.Site{Domain: "app.example.com", SSL: true, SSLMode: "selfsigned"}, true},
+		{"le-site-selfsigned-group", config.Site{Domain: "app.example.com", SSL: true, Aliases: group("selfsigned")}, true},
+		{"selfsigned-site-le-group", config.Site{Domain: "app.example.com", SSL: true, SSLMode: "selfsigned", Aliases: group("letsencrypt")}, true},
+		{"le-site-inheriting-group", config.Site{Domain: "app.example.com", SSL: true, Aliases: group("")}, false},
+		{"non-ssl-site-with-group", config.Site{Domain: "app.example.com", SSLMode: "selfsigned", Aliases: group("")}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := anySiteSelfSigned(&config.Server{Sites: []config.Site{c.site}}); got != c.want {
+				t.Errorf("anySiteSelfSigned = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestNamedByConfig: a host the config names (a site domain or an alias
+// name) is served through the catch-all; any other name is refused by it.
+func TestNamedByConfig(t *testing.T) {
+	srv := &config.Server{Sites: []config.Site{
+		{Domain: "app.example.com", Aliases: []config.SiteAlias{{Names: []string{"shop.example.net", "www.shop.example.net"}}}},
+		{Domain: "blog.example.org"},
+	}}
+	for name, want := range map[string]bool{
+		"app.example.com":      true,
+		"www.shop.example.net": true,
+		"blog.example.org":     true,
+		"203.0.113.10":         false,
+		"host.example.com":     false,
+	} {
+		if got := namedByConfig(srv, name); got != want {
+			t.Errorf("namedByConfig(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// TestStatusAliasProblems pins the status gate for alias groups: every
+// group listed with its names in config order and its effective mode (none
+// for a non-SSL site), no invented groups, and after a TLS run a present
+// certificate unless its absence is explained (a Let's Encrypt group whose
+// name does not resolve to the host, or a skip-ssl run).
+func TestStatusAliasProblems(t *testing.T) {
+	stubLookupHost(t, map[string][]string{
+		"host.example.com":     {"203.0.113.10"},
+		"shop.example.net":     {"203.0.113.10"},
+		"www.shop.example.net": {"203.0.113.10"},
+		"away.example.org":     {"203.0.113.99"},
+	})
+	srv := &config.Server{Host: "host.example.com", Sites: []config.Site{
+		{Domain: "app.example.com", SSL: true, SSLMode: "selfsigned", Aliases: []config.SiteAlias{
+			{Names: []string{"shop.example.net", "www.shop.example.net"}},
+			{Names: []string{"away.example.org"}, SSLMode: "letsencrypt"},
+		}},
+		{Domain: "plain.example.com", Aliases: []config.SiteAlias{{Names: []string{"plain.example.net"}}}},
+		{Domain: "solo.example.com", SSL: true},
+	}}
+	converged := func() []status.SiteStatus {
+		return []status.SiteStatus{
+			{Domain: "app.example.com", Aliases: []status.AliasStatus{
+				{Names: []string{"shop.example.net", "www.shop.example.net"}, Cert: status.CertStatus{Mode: "selfsigned", Present: true}},
+				{Names: []string{"away.example.org"}, Cert: status.CertStatus{Mode: "letsencrypt"}},
+			}},
+			{Domain: "plain.example.com", Aliases: []status.AliasStatus{{Names: []string{"plain.example.net"}}}},
+			{Domain: "solo.example.com"},
+		}
+	}
+	cases := []struct {
+		name         string
+		skipSSL      bool
+		mutate       func([]status.SiteStatus) []status.SiteStatus
+		wantProblem  string // "" = no problem expected
+		wantNoteName string
+	}{
+		{"converged", false, nil, "", "away.example.org"},
+		{"names-reordered", false, func(s []status.SiteStatus) []status.SiteStatus {
+			s[0].Aliases[0].Names = []string{"www.shop.example.net", "shop.example.net"}
+			return s
+		}, "names", ""},
+		{"group-missing", false, func(s []status.SiteStatus) []status.SiteStatus {
+			s[0].Aliases = s[0].Aliases[:1]
+			return s
+		}, "1 alias groups", ""},
+		{"invented-group", false, func(s []status.SiteStatus) []status.SiteStatus {
+			s[2].Aliases = []status.AliasStatus{{Names: []string{"shop.example.net"}}}
+			return s
+		}, "solo.example.com", ""},
+		{"wrong-mode", false, func(s []status.SiteStatus) []status.SiteStatus {
+			s[0].Aliases[0].Cert.Mode = "letsencrypt"
+			return s
+		}, "mode", ""},
+		{"non-ssl-group-with-mode", false, func(s []status.SiteStatus) []status.SiteStatus {
+			s[1].Aliases[0].Cert.Mode = "letsencrypt"
+			return s
+		}, "plain.example.net", ""},
+		{"selfsigned-cert-absent-after-tls-run", false, func(s []status.SiteStatus) []status.SiteStatus {
+			s[0].Aliases[0].Cert.Present = false
+			return s
+		}, "shop.example.net", ""},
+		{"selfsigned-cert-absent-under-skip-ssl", true, func(s []status.SiteStatus) []status.SiteStatus {
+			s[0].Aliases[0].Cert.Present = false
+			return s
+		}, "", "shop.example.net"},
+		{"site-row-missing", false, func(s []status.SiteStatus) []status.SiteStatus {
+			return s[1:]
+		}, "app.example.com", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sites := converged()
+			if c.mutate != nil {
+				sites = c.mutate(sites)
+			}
+			problems, notes := statusAliasProblems(sites, srv, c.skipSSL)
+			if c.wantProblem == "" && len(problems) != 0 {
+				t.Errorf("problems = %q, want none", problems)
+			}
+			if c.wantProblem != "" && !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, c.wantProblem) }) {
+				t.Errorf("problems = %q, want one mentioning %q", problems, c.wantProblem)
+			}
+			if c.wantNoteName != "" && !slices.ContainsFunc(notes, func(n string) bool { return strings.Contains(n, c.wantNoteName) }) {
+				t.Errorf("notes = %q, want one mentioning %q", notes, c.wantNoteName)
+			}
+		})
 	}
 }

@@ -5,10 +5,12 @@ package integration
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/robsonek/berth/internal/config"
 	"github.com/robsonek/berth/internal/status"
 )
 
@@ -30,8 +32,9 @@ import (
 // no manifest was written. The strict assertions therefore apply only to a
 // full (!skipSSL) run; a truncated run logs those states instead. Reachability,
 // probe completeness and drift-scan COMPLETION are asserted unconditionally: a
-// partial scan passing the gate would defeat its purpose.
-func assertStatus(t *testing.T, cfgPath string, skipSSL, sslStaging bool) {
+// partial scan passing the gate would defeat its purpose. So are the alias
+// group rows (statusAliasProblems); srv is the config loaded from cfgPath.
+func assertStatus(t *testing.T, cfgPath string, srv *config.Server, skipSSL, sslStaging bool) {
 	t.Helper()
 	// Fresh deadline, mirroring assertSecondRunIdempotent: the shared test
 	// context may be nearly exhausted by a slow first provision. The collector
@@ -66,6 +69,13 @@ func assertStatus(t *testing.T, cfgPath string, skipSSL, sslStaging bool) {
 	// the probe broke silently and the service loops below would be vacuous.
 	if len(h.Services) == 0 {
 		t.Error("status: no service rows parsed")
+	}
+	problems, notes := statusAliasProblems(h.Sites, srv, skipSSL)
+	for _, n := range notes {
+		t.Logf("status: %s", n)
+	}
+	for _, p := range problems {
+		t.Errorf("status: %s", p)
 	}
 
 	if skipSSL {
@@ -123,4 +133,54 @@ func assertStatus(t *testing.T, cfgPath string, skipSSL, sslStaging bool) {
 			t.Errorf("status: service %s: active=%v enabled=%v, want both true", sv.Name, sv.Active, sv.Enabled)
 		}
 	}
+}
+
+// statusAliasProblems checks the alias group rows of the status report (the
+// JSON's sites[].aliases) against the config: every site has its row, each
+// lists exactly its groups with their names in config order and their
+// effective cert mode (none for a non-SSL site, like the site's own cert),
+// and a site without groups lists none. Each group's certificate must be
+// present unless its absence is explained (certAbsenceExplained: a skip-ssl
+// run, or a Let's Encrypt group with a name that does not resolve to the
+// host); an explained absence is returned as a note to log instead.
+func statusAliasProblems(sites []status.SiteStatus, srv *config.Server, skipSSL bool) (problems, notes []string) {
+	byDomain := make(map[string]status.SiteStatus, len(sites))
+	for _, st := range sites {
+		byDomain[st.Domain] = st
+	}
+	for _, site := range srv.Sites {
+		st, ok := byDomain[site.Domain]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s: no site row", site.Domain))
+			continue
+		}
+		units := aliasUnits(site)
+		if len(st.Aliases) != len(units) {
+			problems = append(problems, fmt.Sprintf("%s: %d alias groups reported, want %d", site.Domain, len(st.Aliases), len(units)))
+			continue
+		}
+		for i, u := range units {
+			got := st.Aliases[i]
+			if !slices.Equal(got.Names, u.Names) {
+				problems = append(problems, fmt.Sprintf("%s: alias group %d names %v, want %v (config order)", site.Domain, i+1, got.Names, u.Names))
+				continue
+			}
+			wantMode := ""
+			if site.SSL {
+				wantMode = u.Mode
+			}
+			if got.Cert.Mode != wantMode {
+				problems = append(problems, fmt.Sprintf("%s: alias group %s cert mode %q, want %q", site.Domain, u.Key, got.Cert.Mode, wantMode))
+			}
+			if !site.SSL || got.Cert.Present {
+				continue
+			}
+			if why, ok := certAbsenceExplained(u, srv.Host, skipSSL); ok {
+				notes = append(notes, fmt.Sprintf("%s: alias group %s has no certificate (%s)", site.Domain, u.Key, why))
+				continue
+			}
+			problems = append(problems, fmt.Sprintf("%s: alias group %s reports no certificate after a TLS run", site.Domain, u.Key))
+		}
+	}
+	return problems, notes
 }
