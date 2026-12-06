@@ -2887,3 +2887,108 @@ func TestTLSApplySweepsPredecessorOnceReplacementIssued(t *testing.T) {
 		t.Errorf("Changes = %q, want %q", cr.Changes, want)
 	}
 }
+
+// certbotStagingLineage renders one `certbot certificates` block of a
+// staging (TEST_CERT) lineage.
+func certbotStagingLineage(name string, domains []string, expiry time.Time) string {
+	return "  Certificate Name: " + name + "\n" +
+		"    Domains: " + strings.Join(domains, " ") + "\n" +
+		"    Expiry Date: " + expiry.Format("2006-01-02 15:04:05-07:00") + " (INVALID: TEST_CERT)\n"
+}
+
+// TestTLSAliasStagingProductionMatrix: an alias group follows the site's
+// staging/production rules, name-set changes included.
+func TestTLSAliasStagingProductionMatrix(t *testing.T) {
+	later := time.Now().Add(60 * 24 * time.Hour)
+	primary := certbotLineage("app.example.com", []string{"app.example.com"}, later)
+	staging := provision.RunCtx{SSLStaging: true}
+
+	t.Run("staging run keeps a production lineage whose names changed", func(t *testing.T) {
+		s := tlsAliasServer(shopNames())
+		withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+		host := func() *bssh.FakeRunner {
+			f := bssh.NewFakeRunner()
+			f.On("certbot certificates", bssh.Result{Stdout: certbotFound(primary,
+				certbotLineage("shop.example.net", []string{"shop.example.net"}, later))})
+			stubLEHookTail(f)
+			return f
+		}
+		c := host()
+		hookStub(t, c)
+		c.On("systemctl is-active certbot.timer", bssh.Result{Stdout: "active\n"})
+		cr, err := TLS().Check(context.Background(), staging, s, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cr.Satisfied {
+			t.Errorf("a staging run must leave a production group lineage alone; got %s %v", cr.Reason, cr.Changes)
+		}
+		a := host()
+		if err := TLS().Apply(context.Background(), staging, s, a); err != nil {
+			t.Fatalf("Apply() = %v", err)
+		}
+		for _, call := range a.Calls() {
+			if strings.HasPrefix(call.Cmd, "certbot certonly") {
+				t.Errorf("a staging run must not re-issue a production lineage; ran %q", call.Cmd)
+			}
+		}
+	})
+
+	t.Run("production run replaces a staging lineage", func(t *testing.T) {
+		s := tlsAliasServer(shopNames())
+		withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+		host := func() *bssh.FakeRunner {
+			f := bssh.NewFakeRunner()
+			f.On("certbot certificates", bssh.Result{Stdout: certbotFound(primary,
+				certbotStagingLineage("shop.example.net", shopNames(), later))})
+			f.On("cat "+shQuote("/etc/letsencrypt/renewal/shop.example.net.conf"), bssh.Result{
+				Stdout: certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...)})
+			stubLEHookTail(f)
+			return f
+		}
+		cr, err := TLS().Check(context.Background(), provision.RunCtx{}, s, host())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"re-issue production certificate for shop.example.net (--force-renewal)", "install 443 server block"}
+		if cr.Satisfied || !reflect.DeepEqual(cr.Changes, want) {
+			t.Errorf("Check = %+v, want the staging group lineage re-issued", cr)
+		}
+		a := host()
+		a.On("DEBIAN_FRONTEND=noninteractive apt-get install -y certbot", bssh.Result{})
+		a.On(shopCertonly+" --force-renewal", bssh.Result{})
+		a.On("test -e "+shQuote("/etc/letsencrypt/live/app.example.com/fullchain.pem"), bssh.Result{})
+		stubSwap(a)
+		if err := TLS().Apply(context.Background(), provision.RunCtx{}, s, a); err != nil {
+			t.Fatalf("Apply() = %v", err)
+		}
+		if countCalls(a, shopCertonly+" --force-renewal") != 1 {
+			t.Errorf("want one production certonly with --force-renewal for the group; calls %v", a.Calls())
+		}
+	})
+
+	t.Run("staging run refuses an expired production lineage", func(t *testing.T) {
+		s := tlsAliasServer(shopNames())
+		withResolver(t, func(_ string) ([]string, error) { return []string{s.Host}, nil })
+		host := func() *bssh.FakeRunner {
+			f := bssh.NewFakeRunner()
+			f.On("certbot certificates", bssh.Result{Stdout: certbotFound(primary,
+				certbotLineage("shop.example.net", shopNames(), time.Now().Add(-24*time.Hour)))})
+			stubLEHookTail(f)
+			return f
+		}
+		want := "production certificate for shop.example.net has expired and a --ssl-staging run cannot renew it; re-run without --ssl-staging"
+		if _, err := TLS().Check(context.Background(), staging, s, host()); err == nil || err.Error() != want {
+			t.Errorf("Check() error = %v, want %q", err, want)
+		}
+		a := host()
+		if err := TLS().Apply(context.Background(), staging, s, a); err == nil || err.Error() != want {
+			t.Errorf("Apply() = %v, want %q", err, want)
+		}
+		for _, call := range a.Calls() {
+			if strings.HasPrefix(call.Cmd, "certbot certonly") {
+				t.Errorf("a staging run must not touch an expired production lineage; ran %q", call.Cmd)
+			}
+		}
+	})
+}
