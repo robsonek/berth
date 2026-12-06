@@ -3,7 +3,7 @@
 Notable changes to berth. Older releases are documented on the
 [GitHub Releases](https://github.com/robsonek/berth/releases) page.
 
-## [Unreleased]
+## [1.3.0] — 2026-12-06
 
 A config that sets `sites[].aliases` or `nginx.reject_unknown_hosts` should
 raise its `requires_berth` to `v1.3.0`, so an older berth names the version it
