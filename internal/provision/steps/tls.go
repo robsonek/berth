@@ -132,6 +132,63 @@ func parseRenewalConf(conf string) renewalConf {
 	return out
 }
 
+// letsencryptArchiveBase roots certbot's archive directories, the
+// versioned files every /etc/letsencrypt/live/<name>/*.pem links into.
+const letsencryptArchiveBase = "/etc/letsencrypt/archive"
+
+// parseLineageConf is parseRenewalConf for the renewal conf of the lineage
+// named name, with one more ownership rule: certbot delete follows the paths
+// a conf names, so a conf is berth's only while every path it names is its
+// own lineage's — archive_dir = /etc/letsencrypt/archive/<name> and
+// cert/privkey/chain/fullchain = /etc/letsencrypt/live/<name>/<file>.pem,
+// exactly as certbot writes them. A conf naming another lineage's paths (a
+// hand-copied one) is foreign, so the sweep keeps it — deleting it would
+// delete that other lineage's files. A missing path line is no evidence
+// either way. The rule only ever withdraws ownership: refs and domains are
+// parseRenewalConf's, so a retained conf still protects what it references.
+func parseLineageConf(name, conf string) renewalConf {
+	pc := parseRenewalConf(conf)
+	if pc.owned && !renewalPathsAreOwn(name, conf) {
+		pc.owned = false
+	}
+	return pc
+}
+
+// renewalPathsAreOwn reports whether every lineage path a renewal conf names
+// (outside [[webroot_map]], whose keys are domains, wherever it sits) is the
+// one certbot writes for the lineage named name. Values are compared as
+// written: any other spelling, even one resolving to the same file, reads as
+// foreign — retention wins every ambiguity.
+func renewalPathsAreOwn(name, conf string) bool {
+	want := map[string]string{
+		"archive_dir": letsencryptArchiveBase + "/" + name,
+		"cert":        config.LetsEncryptLiveBase + "/" + name + "/cert.pem",
+		"privkey":     config.LetsEncryptLiveBase + "/" + name + "/privkey.pem",
+		"chain":       config.LetsEncryptLiveBase + "/" + name + "/chain.pem",
+		"fullchain":   config.LetsEncryptLiveBase + "/" + name + "/fullchain.pem",
+	}
+	inWebrootMap := false
+	for _, line := range strings.Split(conf, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "[[webroot_map]]":
+			inWebrootMap = true
+			continue
+		case strings.HasPrefix(line, "["):
+			inWebrootMap = false
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok || inWebrootMap {
+			continue
+		}
+		if exp, isPath := want[strings.TrimSpace(key)]; isPath && strings.TrimSpace(val) != exp {
+			return false
+		}
+	}
+	return true
+}
+
 const letsencryptRenewalDir = "/etc/letsencrypt/renewal"
 
 // listRenewalConfs inventories certbot's renewal directory the way certbot
@@ -231,7 +288,7 @@ func tlsNameSets(s *config.Server) (kept, shield map[string]bool) {
 
 // discoverTLSOrphans finds the TLS artifacts left behind by sites and alias
 // groups no longer in the config. Every renewal conf is read;
-// parseRenewalConf decides ownership and extracts berth-webroot references.
+// parseLineageConf decides ownership and extracts berth-webroot references.
 // A lineage is swept iff it is berth-owned, its cert name is not a kept name
 // (tlsNameSets), the cert name minus certbot's collision suffix (-0001) is
 // not a kept name, and no [[webroot_map]] key or webroot reference is a
@@ -261,7 +318,7 @@ func discoverTLSOrphans(ctx context.Context, r bssh.Runner, s *config.Server) (t
 		if res.ExitCode != 0 {
 			return tlsOrphans{}, fmt.Errorf("read %s for the orphan sweep: cat exited %d: %s", p, res.ExitCode, strings.TrimSpace(res.Stderr))
 		}
-		pc := parseRenewalConf(res.Stdout)
+		pc := parseLineageConf(name, res.Stdout)
 		shielded := false
 		for _, d := range pc.refs {
 			if shield[d] {

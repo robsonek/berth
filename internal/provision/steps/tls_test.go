@@ -2390,3 +2390,75 @@ func TestSweepKeepsConvergedAliasGroup(t *testing.T) {
 		}
 	}
 }
+
+// TestParseLineageConfRequiresItsOwnPaths: certbot delete follows the paths
+// a renewal conf names, so a conf counts as berth's only while every path it
+// names is its own lineage's — archive_dir /etc/letsencrypt/archive/<name>,
+// cert/privkey/chain/fullchain /etc/letsencrypt/live/<name>/<file>.pem. A
+// missing path line is no evidence either way; a path naming another lineage
+// (a hand-copied conf) is foreign, so the conf is retained. Only ownership
+// moves: refs and domains stay, so a retained conf still protects its webroot.
+func TestParseLineageConfRequiresItsOwnPaths(t *testing.T) {
+	own := certbotRenewalConf("old.example.net", "/var/www/berth-acme/old.example.net", "old.example.net")
+	copied := certbotRenewalConf("shop.example.net", "/var/www/berth-acme/old.example.net", "old.example.net")
+	swap := func(from, to string) string { return strings.Replace(own, from, to, 1) }
+	cases := []struct {
+		name  string
+		conf  string
+		owned bool
+	}{
+		{"every path its own", own, true},
+		{"no path lines (no evidence)", berthRenewalConf("old.example.net"), true},
+		{"copied conf naming another lineage", copied, false},
+		{"archive_dir elsewhere", swap("archive_dir = /etc/letsencrypt/archive/old.example.net", "archive_dir = /etc/letsencrypt/archive/shop.example.net"), false},
+		{"cert elsewhere", swap("cert = /etc/letsencrypt/live/old.example.net/cert.pem", "cert = /etc/letsencrypt/live/shop.example.net/cert.pem"), false},
+		{"privkey elsewhere", swap("privkey = /etc/letsencrypt/live/old.example.net/privkey.pem", "privkey = /etc/letsencrypt/live/shop.example.net/privkey.pem"), false},
+		{"chain elsewhere", swap("chain = /etc/letsencrypt/live/old.example.net/chain.pem", "chain = /etc/letsencrypt/live/shop.example.net/chain.pem"), false},
+		{"fullchain elsewhere", swap("fullchain = /etc/letsencrypt/live/old.example.net/fullchain.pem", "fullchain = /etc/letsencrypt/live/shop.example.net/fullchain.pem"), false},
+		{"path spelled differently", swap("cert = /etc/letsencrypt/live/old.example.net/cert.pem", "cert = /etc/letsencrypt/live/old.example.net/../old.example.net/cert.pem"), false},
+		{"path inside renewalparams", own + "[renewalparams]\ncert = /etc/letsencrypt/live/shop.example.net/cert.pem\n", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := parseLineageConf("old.example.net", c.conf)
+			if got.owned != c.owned {
+				t.Errorf("owned = %v, want %v", got.owned, c.owned)
+			}
+			base := parseRenewalConf(c.conf)
+			if !reflect.DeepEqual(got.refs, base.refs) || !reflect.DeepEqual(got.domains, base.domains) || got.unbounded != base.unbounded {
+				t.Errorf("only ownership may change: got %+v, parseRenewalConf %+v", got, base)
+			}
+		})
+	}
+}
+
+func TestSweepKeepsConfCopiedFromAnotherLineage(t *testing.T) {
+	// old-shop.example.net's conf was hand-copied from the group's: its
+	// paths name /etc/letsencrypt/live/shop.example.net, so certbot delete
+	// --cert-name old-shop.example.net would delete the group's live
+	// certificate. It is retained, and so is the webroot it references.
+	s := tlsAliasServer(shopNames())
+	host := func(oldConf string) *bssh.FakeRunner {
+		f := bssh.NewFakeRunner()
+		stubSweepHost(f, []hostLineage{
+			primaryLineage(),
+			{"shop.example.net", certbotRenewalConf("shop.example.net", "/var/www/berth-acme/shop.example.net", shopNames()...)},
+			{"old-shop.example.net", oldConf},
+		}, []string{"app.example.com", "shop.example.net", "old-shop.example.net"}, nil)
+		return f
+	}
+	copied := certbotRenewalConf("shop.example.net", "/var/www/berth-acme/old-shop.example.net", "old-shop.example.net")
+	if got := sweepPlan(t, s, host(copied)); len(got) != 0 {
+		t.Errorf("a conf whose paths name another lineage must be retained with its webroot; sweep = %v", got)
+	}
+	// Negative control: the same lineage with its own paths is berth's and
+	// is swept as before.
+	own := certbotRenewalConf("old-shop.example.net", "/var/www/berth-acme/old-shop.example.net", "old-shop.example.net")
+	want := []string{
+		"certbot delete --cert-name old-shop.example.net",
+		"rm -rf /var/www/berth-acme/old-shop.example.net",
+	}
+	if got := sweepPlan(t, s, host(own)); !reflect.DeepEqual(got, want) {
+		t.Errorf("sweep = %v, want %v", got, want)
+	}
+}
