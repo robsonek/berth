@@ -30,9 +30,12 @@ func parseEnv(content string) map[string]string {
 
 // trustedDBConn carries the engine-level connection identity every root
 // probe is built from — the engine's EnvConnection(), never the
-// tenant-writable .env.
+// tenant-writable .env. conns is the engine's EnvConnections(): the
+// DB_CONNECTION values a live .env may carry (MariaDB accepts mariadb and
+// mysql — the same server over the same socket).
 type trustedDBConn struct {
 	driver, host, port, socket string
+	conns                      []string
 }
 
 // trustedDBConnFor resolves the configured engine's EnvConnection into a
@@ -44,7 +47,7 @@ func trustedDBConnFor(t *testing.T, srv *config.Server) trustedDBConn {
 		t.Fatalf("engine %q: %v", srv.Database.Engine, err)
 	}
 	driver, host, port, socket := eng.EnvConnection()
-	return trustedDBConn{driver: driver, host: host, port: port, socket: socket}
+	return trustedDBConn{driver: driver, conns: eng.EnvConnections(), host: host, port: port, socket: socket}
 }
 
 // assertEnvIdentityFidelity proves a live shared/.env's non-secret DB fields
@@ -57,8 +60,18 @@ func trustedDBConnFor(t *testing.T, srv *config.Server) trustedDBConn {
 // nothing about the app. label prefixes every failure.
 func assertEnvIdentityFidelity(ctx context.Context, t *testing.T, c *bssh.Client, label, envPath string, conn trustedDBConn, dbUser, dbName string) {
 	t.Helper()
+	// DB_CONNECTION may name any of the engine's connections; the first
+	// accepted one ends the search, an I/O failure is never "try the next".
+	connExit := 3
+	for _, want := range conn.conns {
+		if connExit = envFieldExit(ctx, t, c, envPath, "DB_CONNECTION", want); connExit == 0 || connExit == 2 {
+			break
+		}
+	}
+	if connExit != 0 {
+		fidelityFatal(t, label, "DB_CONNECTION", envPath, strings.Join(conn.conns, " or "), connExit)
+	}
 	for _, f := range [][2]string{
-		{"DB_CONNECTION", conn.driver},
 		{"DB_HOST", conn.host},
 		{"DB_PORT", conn.port},
 		{"DB_USERNAME", dbUser},

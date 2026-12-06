@@ -22,6 +22,16 @@ func TestDBProbeStdinCmdMariaDBSocket(t *testing.T) {
 	}
 }
 
+// The seeded mariadb connection reaches the same server as mysql: the probe
+// must be the same mariadb client command for both.
+func TestDBProbeStdinCmdMariaDBConnectionMatchesMySQL(t *testing.T) {
+	got := dbProbeStdinCmd("mariadb", "localhost", "3306", "/run/mysqld/mysqld.sock", "b_app_1234abcd", "app_db", "SELECT 1")
+	want := dbProbeStdinCmd("mysql", "localhost", "3306", "/run/mysqld/mysqld.sock", "b_app_1234abcd", "app_db", "SELECT 1")
+	if got != want || got == "false" {
+		t.Errorf("mariadb probe = %q, want the mysql one %q", got, want)
+	}
+}
+
 func TestDBProbeStdinCmdMySQLTCP(t *testing.T) {
 	got := dbProbeStdinCmd("mysql", "127.0.0.1", "3306", "", "b_app_1234abcd", "app_db", "SELECT 1")
 	want := `IFS= read -r pw; MYSQL_PWD="$pw" mariadb -h'127.0.0.1' -P'3306' -u'b_app_1234abcd' 'app_db' -e 'SELECT 1'`
