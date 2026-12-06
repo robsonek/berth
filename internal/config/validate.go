@@ -505,6 +505,31 @@ func (s *Server) Validate() error {
 			}
 		}
 	}
+	return s.validateSiteDomainsBound()
+}
+
+// validateSiteDomainsBound holds every site domain to MaxAliasNameLen once the
+// config uses alias groups or nginx.reject_unknown_hosts. nginx builds no
+// server_names hash while a port has a single server; a group's server
+// blocks or the catch-all add a second one, and from then on the site
+// domains share the hash with the alias names — a domain over the bound
+// overflows a bucket and nginx -t fails. A config without either key is
+// untouched: its domains keep the 77-character cap alone.
+func (s *Server) validateSiteDomainsBound() error {
+	extraServers := s.Nginx.RejectUnknownHosts
+	for _, site := range s.Sites {
+		if len(site.Aliases) > 0 {
+			extraServers = true
+		}
+	}
+	if !extraServers {
+		return nil
+	}
+	for _, site := range s.Sites {
+		if len(site.Domain) > MaxAliasNameLen {
+			return fmt.Errorf("site %s: the domain is %d characters; with alias groups or nginx.reject_unknown_hosts a site domain may have at most %d (another server on the same port makes nginx hash every server name, and a longer name overflows the default server_names_hash_bucket_size, so nginx -t fails)", site.Domain, len(site.Domain), MaxAliasNameLen)
+		}
+	}
 	return nil
 }
 
@@ -1026,6 +1051,13 @@ func validateAliases(site Site) error {
 			}
 			if !reEmail.MatchString(site.SSLEmail) {
 				return fail("ssl_email %q is not a valid email address", site.SSLEmail)
+			}
+			// Let's Encrypt issues only for fully qualified names; a local
+			// single-label name can still be served self-signed.
+			for _, n := range a.Names {
+				if !strings.Contains(n, ".") {
+					return fail("%q is a single-label name; Let's Encrypt issues certificates only for names with at least two labels — use ssl_mode: selfsigned for a local name", n)
+				}
 			}
 		}
 	}

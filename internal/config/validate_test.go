@@ -1104,6 +1104,12 @@ func TestValidateSiteAliases(t *testing.T) {
 		{"inherited selfsigned group needs no email", selfsignedNoEmail(aliases(gm("", "shop.example.net"))), ""},
 		{"cloudflare_only + inherited selfsigned group", cfOnlySelfsigned(aliases(gm("", "shop.example.net"))), ""},
 		{"plain-http aliases on ssl:false site", noSSL(aliases(gm("", "shop.example.net", "www.shop.example.net"))), ""},
+		// Let's Encrypt issues only for names with at least two labels; a
+		// self-signed or plain-HTTP group may use a local single-label name.
+		{"single-label le name", aliases(g("shop")), "single-label"},
+		{"single-label inherited le name", aliases(gm("", "shop.example.net", "shop")), "single-label"},
+		{"single-label selfsigned name ok", aliases(gm("selfsigned", "shop")), ""},
+		{"single-label plain-http name ok", noSSL(aliases(gm("", "shop"))), ""},
 		{"le group on selfsigned site needs a valid email", func(s *Server) {
 			aliases(g("shop.example.net"))(s)
 			s.Sites[0].SSLMode = "selfsigned"
@@ -1193,5 +1199,59 @@ func TestValidateAliasNamesCap(t *testing.T) {
 	over.Sites[0].Aliases = []SiteAlias{group(101)}
 	if err := over.Validate(); err == nil || !strings.Contains(err.Error(), "100") {
 		t.Fatalf("101 names: Validate() = %v, want an error containing 100", err)
+	}
+}
+
+// TestValidateSiteDomainBoundWithExtraServers: alias groups and the catch-all
+// add a second server on a port, which makes nginx build its server_names
+// hash; a site domain longer than MaxAliasNameLen then overflows a bucket
+// and nginx -t fails. With either key every site domain is held to the
+// alias bound; a config without them keeps the 77-character cap alone.
+func TestValidateSiteDomainBoundWithExtraServers(t *testing.T) {
+	long := strings.Repeat("a", 38) + ".example.com" // 50 characters
+	edge := strings.Repeat("a", 34) + ".example.com" // 46 characters
+	cases := []struct {
+		name   string
+		mutate func(*Server)
+		bad    string // the domain the error must name; "" = valid
+	}{
+		{"long domain alone", func(s *Server) { s.Sites[0].Domain = long }, ""},
+		{"long domain, two sites, no new keys", func(s *Server) {
+			s.Sites = append(s.Sites, multiSite().Sites[1])
+			s.Sites[0].Domain = long
+		}, ""},
+		{"long domain with aliases", func(s *Server) {
+			s.Sites[0].Domain = long
+			s.Sites[0].Aliases = []SiteAlias{gm("", "shop.example.net")}
+		}, long},
+		{"long domain with reject_unknown_hosts", func(s *Server) {
+			s.Sites[0].Domain = long
+			s.Nginx.RejectUnknownHosts = true
+		}, long},
+		{"long domain of another site than the one with aliases", func(s *Server) {
+			s.Sites = append(s.Sites, multiSite().Sites[1])
+			s.Sites[1].Domain = long
+			s.Sites[0].Aliases = []SiteAlias{gm("", "shop.example.net")}
+		}, long},
+		{"46-character domain with aliases", func(s *Server) {
+			s.Sites[0].Domain = edge
+			s.Sites[0].Aliases = []SiteAlias{gm("", "shop.example.net")}
+		}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := aliasServer()
+			tc.mutate(s)
+			err := s.Validate()
+			if tc.bad == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.bad) || !strings.Contains(err.Error(), "server_names_hash_bucket_size") {
+				t.Fatalf("Validate() = %v, want an error naming %s and the nginx hash bucket", err, tc.bad)
+			}
+		})
 	}
 }
