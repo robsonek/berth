@@ -2,6 +2,12 @@
 
 Notable changes to berth. Older releases are documented on the [GitHub Releases](https://github.com/robsonek/berth/releases) page.
 
+## [1.4.1] — 2026-12-22
+
+### Security
+
+- **Go 1.27.4 → 1.27.5, clearing four standard-library advisories** that govulncheck reported as reachable from berth: GO-2026-7052 (`net/http/httputil`: excessive CPU use when `ReverseProxy` forwards many trailers), GO-2026-7051 (`net/http`: excessive CPU use converting over-long internationalised host names), GO-2026-7049 (`net/http`: an `https://` proxy could read an HTTPS request sent after a plain HTTP request to the same host) and GO-2026-7038 (`encoding/json`: excessive memory use decoding crafted input). berth's exposure is small: it runs no HTTP server or proxy, its only HTTP request goes to a fixed HTTPS address, and the only JSON it decodes is its own secret cache and the backup snapshot list from the managed host. A toolchain change only, with no code change.
+
 ## [1.4.0] — 2026-12-06
 
 ### Changed
